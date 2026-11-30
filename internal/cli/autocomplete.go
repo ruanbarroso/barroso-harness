@@ -1,6 +1,7 @@
 // The prompt's autocomplete popup (OpenCode's component/prompt/autocomplete.tsx):
 // "/" at the very start of the prompt lists commands and skills, "@" at the
-// start of a word lists files under the working directory. The popup sits right
+// start of a word lists files and folders under the working directory (a folder
+// has a trailing "/" and a different icon). The popup sits right
 // above the prompt, at most 10 rows; up/down (ctrl+p/ctrl+n) move, Enter or Tab
 // insert, Esc hides, and a mouse-up on a row picks it.
 package cli
@@ -35,8 +36,17 @@ var skipComplete = map[string]bool{".git": true, "node_modules": true, "vendor":
 // key loop.
 const walkLimit = 5000
 
-// listFiles returns the paths under root, slash-separated and relative, up to
-// walkLimit, the way the glob tool walks them. A variable so tests can pin it.
+// Icons shown to the left of an "@" row. Both are one column wide, which is
+// what visWidth assumes (an emoji would take two and misalign the popup).
+const (
+	iconDir  = "▸"
+	iconFile = "·"
+)
+
+// listFiles returns the files and folders under root, slash-separated and
+// relative, up to walkLimit, the way the glob tool walks them. A folder ends
+// with "/", which is how the popup tells it from a file. A variable so tests
+// can pin it.
 var listFiles = func(root string) []string {
 	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
 	defer cancel()
@@ -49,8 +59,14 @@ var listFiles = func(root string) []string {
 			return nil
 		}
 		if d.IsDir() {
-			if p != root && (skipComplete[d.Name()] || strings.HasPrefix(d.Name(), ".")) {
+			if p == root {
+				return nil
+			}
+			if skipComplete[d.Name()] || strings.HasPrefix(d.Name(), ".") {
 				return filepath.SkipDir
+			}
+			if rel, rerr := filepath.Rel(root, p); rerr == nil {
+				out = append(out, filepath.ToSlash(rel)+"/")
 			}
 			return nil
 		}
@@ -104,7 +120,11 @@ func (t *screen) refreshAC() {
 	} else {
 		files := t.fileCache(cwd)
 		for _, j := range fuzzyRank(len(files), q, func(i int) string { return files[i] }) {
-			items = append(items, completionEntry{text: "@" + files[j]})
+			icon := iconFile
+			if strings.HasSuffix(files[j], "/") {
+				icon = iconDir
+			}
+			items = append(items, completionEntry{text: "@" + files[j], icon: icon})
 			if len(items) == 20 {
 				break
 			}
@@ -219,6 +239,15 @@ func (t *screen) acMouse(k keyEvent) bool {
 	return false
 }
 
+// rowIcon is the icon column of a row: the icon and a space, or nothing for
+// rows that have none (commands and skills).
+func rowIcon(it completionEntry) string {
+	if it.icon == "" {
+		return ""
+	}
+	return it.icon + " "
+}
+
 // drawAC paints the popup directly above the prompt box, over the transcript.
 func (t *screen) drawAC(sb *strings.Builder, f frame) {
 	if !t.acOpen() {
@@ -247,16 +276,16 @@ func (t *screen) drawAC(sb *strings.Builder, f frame) {
 		case len(a.items) == 0 && a.trigger == '/':
 			body = grayf(" No matching commands")
 		case len(a.items) == 0:
-			body = grayf(" No matching files")
+			body = grayf(" No matching files or folders")
 		default:
 			idx := off + i
 			it := a.items[idx]
 			a.geo[row] = idx
 			name := it.text + strings.Repeat(" ", pad-visWidth(it.text)+2)
 			if idx == a.sel {
-				body = withBg(fgSelected+" "+name+it.desc, bgAccent, width-1)
+				body = withBg(fgSelected+" "+rowIcon(it)+name+it.desc, bgAccent, width-1)
 			} else {
-				body = " " + color(colorText, name) + grayf(it.desc)
+				body = " " + grayf(rowIcon(it)) + color(colorText, name) + grayf(it.desc)
 			}
 		}
 		fmt.Fprintf(sb, "\033[%d;1H%s%s", row, bgScreen+edge, withBg(body, "\033[48;2;30;30;30m", width-1))

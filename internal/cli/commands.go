@@ -56,6 +56,7 @@ func printCommands(out io.Writer) {
 type completionEntry struct {
 	text string // inserted text, e.g. "/model"
 	desc string
+	icon string // one-column glyph drawn left of the row, "" for none
 }
 
 // noArgCommand reports whether name is a registered command whose usage takes

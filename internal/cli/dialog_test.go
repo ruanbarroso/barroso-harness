@@ -5,6 +5,7 @@ package cli
 import (
 	"context"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -207,6 +208,60 @@ func TestToast(t *testing.T) {
 	}
 	if !sc.toastHit(3, g[1]+2) || sc.toastHit(3, 1) {
 		t.Fatal("hit-test")
+	}
+}
+
+// "@" lists folders too: a folder ends with "/" and carries the folder icon, a
+// file carries the file icon, and picking a folder inserts it with the slash.
+func TestAutocompleteFolders(t *testing.T) {
+	before := listFiles
+	defer func() { listFiles = before }()
+	listFiles = func(string) []string { return []string{"internal/", "internal/cli/", "internal/cli/screen.go", "README.md"} }
+	sc := &screen{out: &strings.Builder{}}
+	sc.src = &dialogSource{cwd: "."}
+	sc.editor().Insert("see @cli")
+	sc.refreshAC()
+	if !sc.acOpen() || sc.ac.items[0].text != "@internal/cli/" || sc.ac.items[0].icon != iconDir {
+		t.Fatalf("folder row = %+v", sc.ac)
+	}
+	var file *completionEntry
+	for i := range sc.ac.items {
+		if sc.ac.items[i].text == "@internal/cli/screen.go" {
+			file = &sc.ac.items[i]
+		}
+	}
+	if file == nil || file.icon != iconFile || file.icon == iconDir {
+		t.Fatalf("file row = %+v", sc.ac.items)
+	}
+	sc.acKey(keyEnter)
+	if sc.editor().Text() != "see @internal/cli/ " {
+		t.Fatalf("after enter = %q", sc.editor().Text())
+	}
+}
+
+func TestListFilesIncludesFolders(t *testing.T) {
+	root := t.TempDir()
+	for _, p := range []string{"src/pkg", ".hidden", "node_modules/x"} {
+		if err := os.MkdirAll(filepath.Join(root, p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(root, "src", "pkg", "a.go"), []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	got := map[string]bool{}
+	for _, p := range listFiles(root) {
+		got[p] = true
+	}
+	for _, want := range []string{"src/", "src/pkg/", "src/pkg/a.go"} {
+		if !got[want] {
+			t.Errorf("missing %q in %v", want, got)
+		}
+	}
+	for _, bad := range []string{".hidden/", "node_modules/", "./", "/"} {
+		if got[bad] {
+			t.Errorf("unexpected %q", bad)
+		}
 	}
 }
 
