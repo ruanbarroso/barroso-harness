@@ -35,8 +35,10 @@ import (
 // barroso-harness /update may only update itself from its own channel.
 const RepoSlug = "ruanbarroso/barroso-harness"
 
+// originGitHub is the API origin. A var so tests point it at a server.
+var originGitHub = "https://api.github.com"
+
 const (
-	originGitHub = "https://api.github.com"
 	// manifestCap limits the API's JSON response. A release has a few KB of
 	// metadata; 1 MiB is generous slack that still prevents an endless read
 	// if the endpoint ever returns something unexpected.
@@ -120,9 +122,17 @@ func BuscarUltima(ctx context.Context) (Lancamento, error) {
 	}
 	defer resp.Body.Close()
 
-	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
+	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden || resp.StatusCode == http.StatusTooManyRequests {
 		if envToken() == "" {
-			return Lancamento{}, fmt.Errorf("channel refused the request (HTTP %s): GitHub's anonymous rate limit may be exhausted; set GITHUB_TOKEN to raise it", resp.Status)
+			// The anonymous API limit (60 requests/hour per IP) is shared by
+			// every bh behind the same address and is easy to exhaust. The
+			// repository is public, so the github.com redirect and the
+			// download URLs, which have no such limit, still answer.
+			rel, errFallback := lancamentoPorRedirect(ctx)
+			if errFallback == nil {
+				return rel, nil
+			}
+			return Lancamento{}, fmt.Errorf("channel refused the request (HTTP %s): GitHub's anonymous rate limit may be exhausted, and the fallback failed too (%v); set GITHUB_TOKEN to raise it", resp.Status, errFallback)
 		}
 		return Lancamento{}, fmt.Errorf("channel rejected the token (HTTP %s): check the token permissions", resp.Status)
 	}
@@ -147,6 +157,30 @@ func BuscarUltima(ctx context.Context) (Lancamento, error) {
 	}
 
 	return pickNewest(releases)
+}
+
+// downloadBase is where a public release's assets live, outside the API.
+var downloadBase = "https://github.com/" + RepoSlug + "/releases/download"
+
+// lancamentoPorRedirect resolves the newest release without the API: the tag
+// comes from the /releases/latest redirect and the assets (this platform's
+// binary and SHA256SUMS) from their public download URLs. Sizes are unknown
+// (0): the download is still bounded by assetCap and checked against the
+// SHA256SUMS digest. Only valid while the repository is public.
+func lancamentoPorRedirect(ctx context.Context) (Lancamento, error) {
+	tag, err := TagUltima(ctx)
+	if err != nil {
+		return Lancamento{}, err
+	}
+	base := downloadBase + "/" + tag + "/"
+	return Lancamento{
+		Version: tag,
+		TagName: tag,
+		Assets: []Asset{
+			{Name: AssetPlataformaNome(), URL: base + AssetPlataformaNome()},
+			{Name: sha256SumsName, URL: base + sha256SumsName},
+		},
+	}, nil
 }
 
 // releaseAPI is the part of a release's JSON tree the package uses, and
