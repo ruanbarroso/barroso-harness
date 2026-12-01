@@ -43,14 +43,18 @@ var ctrlNames = map[byte]string{
 	0x18: "ctrl+x", 0x19: "ctrl+y", 0x1a: "ctrl+z", 0x1f: "ctrl+-",
 }
 
-// modPrefix turns an xterm modifier parameter (1 + shift·1 + alt·2 + ctrl·4)
-// into the "ctrl+alt+shift+" prefix of a key name.
+// modPrefix turns an xterm modifier parameter (1 + shift·1 + alt·2 + ctrl·4 +
+// super·8) into the "super+ctrl+alt+shift+" prefix of a key name. Kitty also
+// reports caps/num lock as higher bits; those are ignored.
 func modPrefix(m int) string {
 	if m <= 1 {
 		return ""
 	}
 	m--
 	var p string
+	if m&8 != 0 {
+		p += "super+"
+	}
 	if m&4 != 0 {
 		p += "ctrl+"
 	}
@@ -79,7 +83,11 @@ func arrowName(final byte, mods int) string {
 		}
 		return base
 	}
-	return modPrefix(mods) + base
+	p := modPrefix(mods)
+	if p == "" { // only lock bits set: still the plain key
+		return arrowName(final, 1)
+	}
+	return p + base
 }
 
 // tildeName names the "CSI n ~" family.
@@ -110,10 +118,16 @@ func csiUName(code, mods int) (action, text string) {
 		return p + "tab", ""
 	}
 	if p == "" || p == "shift+" {
+		if p == "shift+" && code >= 'a' && code <= 'z' {
+			code -= 'a' - 'A' // kitty reports the unshifted key
+		}
 		return "", string(rune(code))
 	}
 	if code >= 'A' && code <= 'Z' {
 		code += 'a' - 'A'
+	}
+	if p == "ctrl+" && code == 'j' {
+		return keyNewline, "" // ctrl+j: the line-feed chord, as the legacy byte 0x0a
 	}
 	return p + string(rune(code)), ""
 }
@@ -298,6 +312,12 @@ func decodeCSI(r *bufio.Reader, ch chan<- keyEvent) bool {
 			}
 			return true
 		}
+		if n == 27 && len(nums) >= 3 {
+			// xterm modifyOtherKeys: CSI 27 ; mods ; code ~
+			action, text := csiUName(nums[2], nums[1])
+			ch <- keyEvent{action: action, text: text}
+			return true
+		}
 		if name := tildeName(n, mods); name != "" {
 			ch <- keyEvent{action: name}
 		}
@@ -306,6 +326,9 @@ func decodeCSI(r *bufio.Reader, ch chan<- keyEvent) bool {
 			return true
 		}
 		action, text := csiUName(nums[0], mods)
+		if action == "ctrl+v" {
+			action = "pasteimage" // the legacy byte 0x16 means the same
+		}
 		ch <- keyEvent{action: action, text: text}
 	}
 	// Focus in/out (I/O) and anything unknown are dropped.

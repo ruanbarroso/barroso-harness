@@ -47,6 +47,14 @@ const (
 	escFocusOff   = "\033[?1004l"
 	escPasteOn    = "\033[?2004h" // bracketed paste: \033[200~...\033[201~
 	escPasteOff   = "\033[?2004l"
+	// Enhanced key reporting (kitty protocol, level 1: disambiguate only).
+	// Without it Ctrl+Enter and Shift+Enter arrive as plain Enter on most
+	// terminals, and Cmd+key never arrives at all. Terminals that implement it
+	// (kitty, iTerm2, WezTerm, Ghostty, foot, Alacritty) send CSI-u for the
+	// chords; the others ignore the request and keep the legacy chords (ctrl+j
+	// and "\" + Enter). Plain text keys stay plain text at this level.
+	escKeysOn  = "\033[>1u"
+	escKeysOff = "\033[<u"
 	pasteStart    = "\033[200~"
 	pasteEnd      = "\033[201~"
 	escSyncStart  = "\033[?2026h" // paints the whole frame at once (no flicker)
@@ -212,6 +220,9 @@ type screen struct {
 	// leaderAt is when ctrl+x was pressed; while the leader waits for its second
 	// key the prompt bar turns border.base, as OpenCode shows it.
 	leaderAt time.Time
+	// boxDragging is true while a mouse drag that started inside the prompt box
+	// is selecting its text.
+	boxDragging bool
 	// panelOff is the sidebar's own scroll offset in lines (its content can grow
 	// taller than the pane). It is independent of the transcript's scroll: the two
 	// scroll separately, as OpenCode's do, and the offset is clamped per frame.
@@ -300,7 +311,7 @@ func itoa(v int) string {
 }
 
 func newScreen(out io.Writer) *screen {
-	fmt.Fprint(out, escAlt+escMouseOn+escFocusOn+escPasteOn+escClear)
+	fmt.Fprint(out, escAlt+escMouseOn+escFocusOn+escPasteOn+escKeysOn+escClear)
 	return &screen{out: out, hits: newHits(), mcpOpen: true,
 		placeholderIdx: int(time.Now().UnixNano() % int64(len(homePlaceholders)))}
 }
@@ -327,7 +338,7 @@ func (t *screen) shutdown() {
 	t.stopSpin()
 	// The tab goes back to a neutral title: the shell (cmd/PowerShell) does not
 	// rewrite it, and the session name would stick to the tab after bh exits.
-	fmt.Fprint(t.out, escPasteOff+escMouseOff+escFocusOff+escShowCursor+escNormal+tabTitle(""))
+	fmt.Fprint(t.out, escKeysOff+escPasteOff+escMouseOff+escFocusOff+escShowCursor+escNormal+tabTitle(""))
 }
 
 // tabTitle is the OSC 0 sequence that sets the terminal tab/window name.
@@ -724,6 +735,37 @@ func fmtTokens(n int) string {
 // follows the caret, see boxView).
 func (t *screen) boxLines(maxBox int) []string { return t.boxView(maxBox).lines }
 
+// paintBoxSelection inverts the selected cells of one visible box row. It runs
+// on the raw row, before the token chips are painted, and highlights the
+// unselected fragments so a chip that is not part of the selection stays a chip
+// (a chip inside it becomes selected text). masked rows are never painted: the
+// secret behind them must not leak into a highlight.
+func (t *screen) paintBoxSelection(l string, s boxSeg, masked bool) string {
+	e := t.editor()
+	if masked {
+		return l
+	}
+	lo, hi, ok := e.selRange()
+	if !ok {
+		return l
+	}
+	from := clampInt(lo-e.lineOffset(s.row), s.start, s.end) - s.start
+	to := clampInt(hi-e.lineOffset(s.row), s.start, s.end) - s.start
+	if from >= to {
+		return l
+	}
+	r := []rune(l)
+	if to > len(r) {
+		to = len(r)
+	}
+	out := highlightTokens(string(r[:from])) +
+		bgSelection + fgSelected + string(r[from:to]) + reset
+	if to < len(r) {
+		out += highlightTokens(string(r[to:]))
+	}
+	return out
+}
+
 // ensure initializes the fields a zero-value screen (the tests build one
 // directly, without newScreen) needs.
 func (t *screen) ensure() {
@@ -983,10 +1025,14 @@ func (t *screen) drawBox(sb *strings.Builder, f frame) {
 	// padding row above the text (paddingTop 1)
 	line(f.boxTop, row(""))
 	maxBox := max(6, t.h/3)
-	for i, l := range t.boxLines(maxBox) {
+	v := t.boxView(maxBox)
+	for i, l := range v.lines {
 		painted := color(colorText, l)
 		if !t.masked {
 			painted = highlightTokens(l)
+		}
+		if len(v.segs) > i {
+			painted = t.paintBoxSelection(l, v.segs[i], t.masked)
 		}
 		// OpenCode shows a placeholder only on the home screen, while the box is
 		// empty; the caret sits on its first cell, so the text starts there.
@@ -1726,7 +1772,7 @@ func runScreen(io IO) int {
 	defer tick.Stop()
 
 	var (
-		history []historyEntry
+		history = loadHistory(historyPath())
 		histPos = -1
 		lead    leader
 		// noticePending: a sub-agent finished while a prompt was waiting.
@@ -1757,6 +1803,16 @@ func runScreen(io IO) int {
 		t.drawLocked()
 		t.mu.Unlock()
 		output <- s
+	}
+	// remember files a submitted prompt in the Up/Down history and on disk.
+	// Repeating the previous prompt does not add a second copy.
+	remember := func(entry historyEntry) {
+		histPos = -1
+		if n := len(history); n > 0 && history[n-1].text == entry.text {
+			return
+		}
+		history = append(history, entry)
+		appendHistory(historyPath(), entry)
 	}
 	edit := func(f func()) {
 		t.mu.Lock()
@@ -1925,7 +1981,7 @@ func runScreen(io IO) int {
 							return
 						}
 						entry, sent, imgs := t.takeInput()
-						history, histPos = append(history, entry), -1
+						remember(entry)
 						t.enqueue(queuedPrompt{entry: entry, sent: sent, images: imgs})
 					})
 				}
@@ -1946,6 +2002,13 @@ func runScreen(io IO) int {
 					l := t.editor().Text()
 					t.mu.Unlock()
 					send(l) // an empty Enter is a valid answer (e.g. keeps the model)
+					continue
+				}
+				// "\" + Enter is a line break: the way out for terminals that
+				// cannot tell Shift/Ctrl/Cmd+Enter from Enter.
+				if !t.masked && t.editor().BackslashNewline() {
+					t.drawLocked()
+					t.mu.Unlock()
 					continue
 				}
 				if strings.TrimSpace(t.editor().Text()) == "" {
@@ -1979,7 +2042,7 @@ func runScreen(io IO) int {
 				if busy {
 					// OpenCode's steer: the message joins the running turn at the
 					// next tool-round boundary instead of cancelling it.
-					history, histPos = append(history, entry), -1
+					remember(entry)
 					if !t.steerTo(sent, imgs) {
 						t.enqueue(queuedPrompt{entry: entry, sent: sent, images: imgs})
 					}
@@ -1991,15 +2054,14 @@ func runScreen(io IO) int {
 					// Prompts already waiting go first: keep the order.
 					t.enqueue(queuedPrompt{entry: entry, sent: sent, images: imgs})
 					t.queuePaused = false
-					history, histPos = append(history, entry), -1
+					remember(entry)
 					t.drawLocked()
 					t.mu.Unlock()
 					continue
 				}
 				t.queueSent(sent, imgs)
 				t.mu.Unlock()
-				history = append(history, entry)
-				histPos = -1
+				remember(entry)
 				send(encodeLine(sent))
 			case keyNewline:
 				edit(func() {
@@ -2027,6 +2089,7 @@ func runScreen(io IO) int {
 				// shows the entry Up brought back (OpenCode's rule).
 				edit(func() {
 					e := t.editor()
+					e.ClearSelection()
 					if !e.caretAtStart() {
 						if e.row > 0 {
 							e.Up()
@@ -2051,6 +2114,7 @@ func runScreen(io IO) int {
 			case keyDown:
 				edit(func() {
 					e := t.editor()
+					e.ClearSelection()
 					if !e.caretAtEnd() {
 						if e.row < len(e.lines)-1 {
 							e.Down()
@@ -2101,15 +2165,20 @@ func runScreen(io IO) int {
 								return
 							}
 						}
-						// A click in the box's text places the caret there.
-						if t.clickBox(k.row, k.col) {
+						// A click in the box's text places the caret there, and a drag
+						// from it selects.
+						if t.boxPress(k.row, k.col) {
 							return
 						}
 						t.mouseDown(k.row, k.col)
 					case "mousedrag":
-						t.mouseDrag(k.row, k.col)
+						if !t.boxDrag(k.row, k.col) {
+							t.mouseDrag(k.row, k.col)
+						}
 					case "mouseup":
-						t.mouseUp(k.row, k.col)
+						if !t.boxRelease() {
+							t.mouseUp(k.row, k.col)
+						}
 					case "mouserelease":
 						t.repaintHoverRegions(t.hits.unhover())
 					case "rightclick":
@@ -2153,6 +2222,7 @@ func runScreen(io IO) int {
 				// they jump to the first / last message.
 				edit(func() {
 					e := t.editor()
+					e.ClearSelection()
 					switch {
 					case !e.empty() && name == "home":
 						e.LineStart()
@@ -2197,6 +2267,10 @@ func runScreen(io IO) int {
 					edit(func() { t.clearSelection() })
 					continue
 				}
+				if t.editor().HasSelection() {
+					edit(func() { t.editor().ClearSelection() })
+					continue
+				}
 				if !busy {
 					continue
 				}
@@ -2224,6 +2298,9 @@ func runScreen(io IO) int {
 				blank := t.editor().empty()
 				t.mu.Unlock()
 				switch {
+				case t.editor().HasSelection():
+					// A selection in the prompt box is copied, not discarded.
+					edit(func() { t.copyText(t.editor().SelectedText()) })
 				case selecting:
 					edit(func() { t.copySelection() })
 				case !blank:
@@ -2236,6 +2313,18 @@ func runScreen(io IO) int {
 					}
 					output <- "/exit"
 				}
+			case "super+c", "ctrl+shift+c", "ctrl+insert", "super+x", "ctrl+shift+x":
+				// Cmd+C / Cmd+X (kitty protocol) and the Windows Terminal
+				// ctrl+shift variants: copy or cut the prompt selection.
+				edit(func() {
+					e := t.editor()
+					if sel := e.SelectedText(); sel != "" {
+						t.copyText(sel)
+						if strings.HasSuffix(name, "+x") {
+							e.DeleteSelection()
+						}
+					}
+				})
 			case "ctrl+d":
 				// Delete forward; on an empty prompt, exit (OpenCode's app.exit).
 				t.mu.Lock()

@@ -59,6 +59,10 @@ type editor struct {
 	// lands in a different column than the user left from.
 	wantCol    int
 	hasWantCol bool
+	// selOn/selAnchor: the selection anchor (see editor_select.go). The
+	// selected span is between the anchor and the caret.
+	selOn     bool
+	selAnchor int
 }
 
 // editSnap is one undoable state of the buffer. The token registry is not
@@ -119,6 +123,7 @@ func (e *editor) Redo() bool {
 
 func (e *editor) restore(s editSnap) {
 	e.lines = s.lines
+	e.selOn = false
 	e.clamp()
 }
 
@@ -327,7 +332,12 @@ func isWordRune(r rune) bool {
 
 // Insert puts text at the caret; "\n" starts a new line.
 func (e *editor) Insert(s string) {
+	// Typing or pasting over a selection replaces it, as one undo step.
 	e.pushUndo()
+	if lo, hi, ok := e.selRange(); ok {
+		e.deleteRangeNoUndo(lo, hi)
+	}
+	e.selOn = false
 	e.redo = nil
 	e.insertNoUndo(s)
 }
@@ -364,6 +374,9 @@ func (e *editor) insertNoUndo(s string) {
 
 // Backspace deletes one rune, or a whole atomic token, before the caret.
 func (e *editor) Backspace() bool {
+	if e.HasSelection() {
+		return e.DeleteSelection()
+	}
 	if e.col == 0 {
 		if e.row == 0 {
 			return false
@@ -394,6 +407,9 @@ func (e *editor) Backspace() bool {
 // DeleteWordBack removes the word before the caret (ctrl+w, ctrl+backspace):
 // the caret moves to the word boundary and everything between is gone.
 func (e *editor) DeleteWordBack() {
+	if e.DeleteSelection() {
+		return
+	}
 	end := e.absCaret()
 	e.WordLeft()
 	if e.absCaret() >= end {
@@ -404,12 +420,18 @@ func (e *editor) DeleteWordBack() {
 
 // DeleteToLineEnd / DeleteToLineStart are ctrl+k and ctrl+u.
 func (e *editor) DeleteToLineEnd() {
+	if e.DeleteSelection() {
+		return
+	}
 	start := e.absCaret()
 	e.LineEnd()
 	e.deleteRange(start, e.absCaret())
 }
 
 func (e *editor) DeleteToLineStart() {
+	if e.DeleteSelection() {
+		return
+	}
 	end := e.absCaret()
 	e.LineStart()
 	e.deleteRange(e.absCaret(), end)
@@ -417,6 +439,9 @@ func (e *editor) DeleteToLineStart() {
 
 // DeleteForward removes one rune, or a whole token, after the caret (ctrl+d).
 func (e *editor) DeleteForward() bool {
+	if e.HasSelection() {
+		return e.DeleteSelection()
+	}
 	r := e.lines[e.row]
 	if e.col >= len(r) {
 		if e.row >= len(e.lines)-1 {
@@ -441,6 +466,13 @@ func (e *editor) deleteRange(from, to int) {
 		return
 	}
 	e.pushUndo()
+	e.deleteRangeNoUndo(from, to)
+}
+
+func (e *editor) deleteRangeNoUndo(from, to int) {
+	if to <= from {
+		return
+	}
 	e.setRuneOffset(from)
 	// Re-read the buffer and drop the runes one by one in the caret's own line
 	// terms: a simpler implementation would rebuild the line array from scratch,
