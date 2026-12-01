@@ -80,7 +80,7 @@ func TestWorkerExitTurnsAPanicIntoAFailureAndNotifies(t *testing.T) {
 	g.running = 1
 	g.mu.Unlock()
 
-	g.workerExit(tk, "boom")
+	g.workerExit(tk, "boom", tk.gen)
 
 	cp, _ := g.snapshot("t1")
 	if cp.Estado != Failed || !strings.Contains(cp.Erro, "panic: boom") {
@@ -102,7 +102,7 @@ func TestWorkerExitTurnsAPanicIntoAFailureAndNotifies(t *testing.T) {
 	}
 
 	// A second exit without a panic never takes the counter below zero.
-	g.workerExit(tk, nil)
+	g.workerExit(tk, nil, tk.gen)
 	g.mu.Lock()
 	running = g.running
 	g.mu.Unlock()

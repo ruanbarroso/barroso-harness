@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/ruanbarroso/barroso-harness/internal/acp"
 	"github.com/ruanbarroso/barroso-harness/internal/config"
@@ -21,6 +22,9 @@ import (
 	"github.com/ruanbarroso/barroso-harness/internal/update"
 	"github.com/ruanbarroso/barroso-harness/internal/wiring"
 )
+
+// noticeSweep is how often undelivered sub-agent results are re-announced.
+const noticeSweep = 20 * time.Second
 
 func serveACP() {
 	cfg, err := config.Load()
@@ -173,6 +177,20 @@ func wireSubagentNotices(ag *acp.Agente, id string, set *wiring.Conjunto) func()
 		return strings.Join(parts, "\n"), true
 	}
 	wake := func() { ag.AvisarSubagentes(id, fetch) }
+	// Safety net: the parent must never stay in the dark. The finish callback
+	// fires once per task; if that single wake-up is lost (session not yet
+	// registered, a turn failure), the undelivered result would sit there
+	// until the user typed "continue". While anything is pending, wake the
+	// delivery loop again every noticeSweep. The loop is a no-op otherwise.
+	if g != nil {
+		go func() {
+			for range time.Tick(noticeSweep) {
+				if g.Pendentes() > 0 {
+					wake()
+				}
+			}
+		}()
+	}
 	if g != nil {
 		g.AoAtividade(func(taskID string, event subagent.Evento) {
 			ag.AvisarAtividadeSubagente(id, taskID, event)

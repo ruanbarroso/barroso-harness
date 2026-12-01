@@ -91,6 +91,10 @@ type session struct {
 	autoIdle   chan struct{}
 	wake       chan struct{}
 	fetch      func() (string, bool)
+	// retryText is a notice whose turn failed and must be delivered again;
+	// noticeRetries counts the consecutive failures (subagent_notice.go).
+	retryText     string
+	noticeRetries int
 
 	// childRenderers keep tool-call IDs stable between each child's start and result.
 	childRenderers map[string]*acpRenderer

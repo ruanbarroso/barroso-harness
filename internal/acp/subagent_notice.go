@@ -25,8 +25,26 @@ package acp
 
 import (
 	"context"
+	"fmt"
 	"io"
+	"time"
 )
+
+// maxNoticeRetries bounds how many times a notice turn that failed (provider
+// down, panic, transient error) is run again. The notice is never dropped on
+// the first failure: the parent must not be left in the dark about results it
+// is waiting for.
+const maxNoticeRetries = 6
+
+// noticeBackoff is the wait before retry n (1-based). A variable so tests can
+// shrink it.
+var noticeBackoff = func(n int) time.Duration {
+	d := 5 * time.Second << (n - 1)
+	if d > 2*time.Minute {
+		d = 2 * time.Minute
+	}
+	return d
+}
 
 // SubagentNoticesCap is the _meta key advertised in agentCapabilities.
 const SubagentNoticesCap = "barroso/subagentNotices"
@@ -93,13 +111,20 @@ func (a *Agente) deliverNotice(s *session, w io.Writer) bool {
 		}
 		a.mu.Lock()
 	}
-	fetch := s.fetch
-	if fetch == nil {
-		a.mu.Unlock()
-		return false
+	// A notice whose turn failed earlier is delivered again, together with
+	// whatever finished meanwhile.
+	text := s.retryText
+	s.retryText = ""
+	if fetch := s.fetch; fetch != nil {
+		if more, ok := fetch(); ok && more != "" {
+			if text != "" {
+				text += "\n" + more
+			} else {
+				text = more
+			}
+		}
 	}
-	text, ok := fetch()
-	if !ok || text == "" {
+	if text == "" {
 		a.mu.Unlock()
 		return false
 	}
@@ -113,9 +138,10 @@ func (a *Agente) deliverNotice(s *session, w io.Writer) bool {
 	rend := &acpRenderer{a: a, w: w, session: s.id}
 	rend.emit("user_message_chunk", map[string]any{"content": map[string]any{"type": "text", "text": text}})
 	stop := a.keepalive(rend, ctx)
-	err := s.turn.Send(ctx, rend, s.cwd, text)
+	err := a.sendGuarded(ctx, s, rend, text)
 	stop()
 	end := map[string]any{"state": "completed"}
+	retry := false
 	if err != nil {
 		end["state"] = "failed"
 		if ctx.Err() != nil {
@@ -123,6 +149,9 @@ func (a *Agente) deliverNotice(s *session, w io.Writer) bool {
 		}
 		end["error"] = errorMessage(err)
 		a.logf("acp: sub-agent notice turn of session %s failed: %v", s.id, err)
+		// A turn the client cancelled is a decision; any other failure keeps
+		// the notice pending so the parent still learns the results.
+		retry = ctx.Err() == nil
 	} else {
 		a.logf("acp: sub-agent notice turn of session %s completed", s.id)
 	}
@@ -133,7 +162,43 @@ func (a *Agente) deliverNotice(s *session, w io.Writer) bool {
 	cancel()
 	idle := s.autoIdle
 	s.autoIdle = nil
+	var after time.Duration
+	switch {
+	case !retry:
+		s.noticeRetries = 0
+	case s.noticeRetries >= maxNoticeRetries:
+		a.logf("acp: sub-agent notice of session %s gave up after %d retries; the text stays in the session history", s.id, s.noticeRetries)
+		s.noticeRetries = 0
+		retry = false
+	default:
+		s.noticeRetries++
+		s.retryText = text
+		after = noticeBackoff(s.noticeRetries)
+	}
+	wake := s.wake
 	a.mu.Unlock()
 	close(idle)
+	if retry {
+		a.logf("acp: sub-agent notice of session %s will be delivered again in %s", s.id, after)
+		time.AfterFunc(after, func() {
+			select {
+			case wake <- struct{}{}:
+			default:
+			}
+		})
+		return false
+	}
 	return true
+}
+
+// sendGuarded runs the notice turn and turns a panic into an error. Without
+// it a panic would kill the delivery loop with the session marked busy
+// forever: no later notice and no client prompt would ever run.
+func (a *Agente) sendGuarded(ctx context.Context, s *session, rend *acpRenderer, text string) (err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			err = fmt.Errorf("panic in notice turn: %v", r)
+		}
+	}()
+	return s.turn.Send(ctx, rend, s.cwd, text)
 }

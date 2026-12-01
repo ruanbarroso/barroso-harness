@@ -337,6 +337,7 @@ func AvisoTerminadas(ts []Tarefa, active int) string {
 			}
 		default:
 			sb.WriteString("error: " + orEmpty(t.Erro) + "\n")
+			sb.WriteString("(this sub-agent did NOT produce a result: relaunch it or go on without it)\n")
 		}
 	}
 	if active > 0 {

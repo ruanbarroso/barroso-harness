@@ -112,6 +112,10 @@ type Tarefa struct {
 	Resultado   string
 	Erro        string
 
+	gen   int       // run generation: a resumed task (Mensagem) starts a new one
+	sinal time.Time // last sign of life from the child (any event); see watch
+	stall string    // set by watch when the child went silent for StallLimite
+
 	cancel     context.CancelFunc
 	ctx        context.Context // child session; born together with the (ctx, cancel) pair
 	sess       *runtime.Session
@@ -146,6 +150,7 @@ type collector struct {
 // The callback may write to the ACP stream and must not run while g.mu is held.
 func (c *collector) activity(event Evento, result bool) {
 	c.g.mu.Lock()
+	c.t.sinal = time.Now()
 	if result {
 		c.t.appendResult(event.Texto)
 	}
@@ -171,13 +176,21 @@ func (c *collector) Tool(name string, _ time.Duration, isErr bool) {
 	}
 	c.g.mu.Lock()
 	defer c.g.mu.Unlock()
+	c.t.sinal = time.Now()
 	c.t.appendTranscript(line)
+}
+
+// touch records a sign of life without storing an event (watch uses it).
+func (c *collector) touch() {
+	c.g.mu.Lock()
+	c.t.sinal = time.Now()
+	c.g.mu.Unlock()
 }
 
 // Optional renderer callbacks retain the same milestones and tool payloads
 // the parent's full-screen transcript displays.
-func (c *collector) Pensando()    {}
-func (c *collector) Contexto(int) {}
+func (c *collector) Pensando()    { c.touch() }
+func (c *collector) Contexto(int) { c.touch() }
 func (c *collector) Pensou(text string, dur time.Duration) {
 	if strings.TrimSpace(text) == "" {
 		return
@@ -199,6 +212,7 @@ func (c *collector) ToolSaida(id, chunk string) {
 	}
 	c.g.mu.Lock()
 	defer c.g.mu.Unlock()
+	c.t.sinal = time.Now()
 	for i := len(c.t.conversa) - 1; i >= 0; i-- {
 		if c.t.conversa[i].ID == id && c.t.conversa[i].Tipo == EventoToolCall {
 			c.t.conversa[i].Texto = limitConversationText(c.t.conversa[i].Texto + chunk)
@@ -208,6 +222,7 @@ func (c *collector) ToolSaida(id, chunk string) {
 }
 func (c *collector) ToolTerminou(id, name, args, output string, dur time.Duration, failed bool) {
 	c.g.mu.Lock()
+	c.t.sinal = time.Now()
 	line := "[tool " + name + "]"
 	if failed {
 		line = "[tool " + name + " error]"
@@ -246,8 +261,10 @@ func (c *collector) Cortada(limit int, gaveUp bool) {
 	c.activity(Evento{Tipo: EventoSistema, Texto: text}, false)
 }
 
-func (c *collector) Eco(string)                           {}
-func (c *collector) Tokens(int, int, time.Duration, bool) {}
+func (c *collector) Eco(string) {}
+func (c *collector) Tokens(int, int, time.Duration, bool) {
+	c.touch()
+}
 
 // Gerente registers and runs the sibling tasks. Thread-safe: the caller
 // creates and queries tasks while the workers run in the background.
@@ -487,6 +504,8 @@ func (t *Tarefa) finish(state, errText string) {
 func (t *Tarefa) markStarted() {
 	t.Estado = Running
 	t.Inicada = time.Now()
+	t.sinal = t.Inicada
+	t.stall = ""
 }
 
 // appendResult adds the model's text to the final result.
@@ -590,9 +609,12 @@ func (g *Gerente) Spawn(ctx context.Context, request string) (string, error) {
 	// unique to the task, so two sub-agents never share a cache or an affinity.
 	t.sess.DefinirConversa(runtime.NovoSessaoID() + "-" + t.ID)
 	t.markStarted()
+	t.gen++
+	gen := t.gen
 	g.running++
 	g.mu.Unlock()
-	go g.run(ctx, t, cwd)
+	go g.watch(t, childCtx)
+	go g.run(ctx, t, cwd, gen)
 	return id, nil
 }
 
@@ -603,8 +625,8 @@ func (g *Gerente) Spawn(ctx context.Context, request string) (string, error) {
 //
 // The child session's (ctx, cancel) pair was already created in Spawn; here it
 // is used and released.
-func (g *Gerente) run(ctx context.Context, t *Tarefa, cwd string) {
-	defer func() { g.workerExit(t, recover()) }()
+func (g *Gerente) run(ctx context.Context, t *Tarefa, cwd string, gen int) {
+	defer func() { g.workerExit(t, recover(), gen) }()
 
 	g.mu.Lock()
 	childCtx, cancel := t.ctx, t.cancel
@@ -633,13 +655,21 @@ func (g *Gerente) run(ctx context.Context, t *Tarefa, cwd string) {
 // its own goroutine and, without recover, used to bring down the whole bh (main
 // session included), so it becomes a task failure; then the slot is released
 // and the parent is notified.
-func (g *Gerente) workerExit(t *Tarefa, recovered any) {
+func (g *Gerente) workerExit(t *Tarefa, recovered any, gen int) {
 	if recovered != nil {
 		g.mu.Lock()
 		g.fin(t, Failed, fmt.Sprintf("panic: %v", recovered))
 		g.mu.Unlock()
 	}
 	g.mu.Lock()
+	// Safety net: whatever way the worker ended, the task must not stay
+	// "running" with nobody behind it, or the parent would wait forever for a
+	// result that cannot come.
+	// Only for THIS run: a task resumed by Mensagem already belongs to a newer
+	// worker (gen differs) and must not be failed by the old one leaving.
+	if t.TerminadaEm.IsZero() && t.gen == gen {
+		g.fin(t, Failed, "the sub-agent worker exited without reporting a result")
+	}
 	if g.running > 0 {
 		g.running--
 	}
@@ -672,6 +702,8 @@ func (g *Gerente) turns(ctx context.Context, t *Tarefa, sess *runtime.Session, c
 				continue
 			}
 			g.fin(t, Completed, "")
+		case t.stall != "":
+			g.fin(t, Failed, t.stall)
 		case childCtx.Err() != nil || ctx.Err() != nil || errors.Is(err, context.Canceled):
 			g.fin(t, Cancelled, "")
 		default:
@@ -726,6 +758,9 @@ func (g *Gerente) Mensagem(id, text string) error {
 	childCtx, cancel := context.WithCancel(parent)
 	t.ctx, t.cancel = childCtx, cancel
 	t.Estado, t.Erro, t.Resultado, t.TerminadaEm = Running, "", "", time.Time{}
+	t.sinal, t.stall = time.Now(), ""
+	t.gen++
+	gen := t.gen
 	// The resumed turn produces a NEW result: reopen delivery, otherwise
 	// Terminadas would skip the task (delivered from the first turn) and the
 	// parent would never receive the second answer.
@@ -737,8 +772,9 @@ func (g *Gerente) Mensagem(id, text string) error {
 	if fn != nil {
 		fn(id, event)
 	}
+	go g.watch(t, childCtx)
 	go func() {
-		defer func() { g.workerExit(t, recover()) }()
+		defer func() { g.workerExit(t, recover(), gen) }()
 		g.turns(parent, t, sess, childCtx, cancel, cwd, text)
 	}()
 	return nil
@@ -767,6 +803,48 @@ func (g *Gerente) Cancelar(id string) bool {
 		return false
 	default:
 		return false
+	}
+}
+
+// Stall detection. A sub-agent that is neither working nor failing (a provider
+// connection that never answers, a tool stuck on a descendant holding a pipe)
+// would stay "running" forever and the parent would wait for it forever. The
+// dealer and the shell tool have their own idle limits (300 s each); this is
+// the last line: a child that produced NO sign of life (event, tool output,
+// token, thinking tick) for StallLimite is cancelled and reported as failed.
+// Variables, not constants, so tests can shrink them.
+var (
+	StallLimite   = 30 * time.Minute
+	stallInterval = 30 * time.Second
+)
+
+// watch cancels the task when it goes silent for StallLimite. It ends with the
+// child context.
+func (g *Gerente) watch(t *Tarefa, childCtx context.Context) {
+	g.mu.Lock()
+	limit, every := StallLimite, stallInterval
+	g.mu.Unlock()
+	tick := time.NewTicker(every)
+	defer tick.Stop()
+	for {
+		select {
+		case <-childCtx.Done():
+			return
+		case <-tick.C:
+		}
+		g.mu.Lock()
+		if t.Estado != Running || t.cancel == nil {
+			g.mu.Unlock()
+			return
+		}
+		if silent := time.Since(t.sinal); silent > limit {
+			t.stall = fmt.Sprintf("stalled: no activity for %s; the sub-agent was stopped and produced no final result", silent.Round(time.Second))
+			cancel := t.cancel
+			g.mu.Unlock()
+			cancel()
+			return
+		}
+		g.mu.Unlock()
 	}
 }
 

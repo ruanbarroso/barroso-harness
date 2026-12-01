@@ -290,3 +290,87 @@ func TestSubagentSystemEventIsTaggedChildActivity(t *testing.T) {
 		t.Fatalf("meta = %+v", a)
 	}
 }
+
+// failTurn fails its first n turns (error or panic) and then answers.
+type failTurn struct {
+	mu      sync.Mutex
+	prompts []string
+	failN   int
+	panics  bool
+}
+
+func (f *failTurn) Send(ctx context.Context, rend runtime.Renderer, _, prompt string) error {
+	f.mu.Lock()
+	f.prompts = append(f.prompts, prompt)
+	n := len(f.prompts)
+	f.mu.Unlock()
+	if n <= f.failN {
+		if f.panics {
+			panic("provider exploded")
+		}
+		return context.DeadlineExceeded
+	}
+	rend.Resposta("ok")
+	return nil
+}
+
+func (f *failTurn) got() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]string(nil), f.prompts...)
+}
+
+// A notice turn that fails (provider down, panic) is delivered again: the parent
+// must not lose the sub-agent result because one attempt failed.
+func TestSubagentNoticeIsRetriedAfterFailedTurn(t *testing.T) {
+	for _, panics := range []bool{false, true} {
+		old := noticeBackoff
+		noticeBackoff = func(int) time.Duration { return 10 * time.Millisecond }
+		turn := &failTurn{failN: 2, panics: panics}
+		h := setup(t, turn)
+		h.a.HabilitarAvisosSubagentes()
+		h.send(t, MetSessionNovo, 1, map[string]any{"cwd": t.TempDir()})
+		waitLines(t, h.out, 1)
+
+		h.a.AvisarSubagentes("s-deadbeef", onceFetch(notice))
+		waitFor(t, func() bool { return len(turn.got()) == 3 })
+		waitFor(t, func() bool { return strings.Contains(h.out.String(), `"`+TurnEndMeta+`":{"state":"completed"}`) })
+		for i, p := range turn.got() {
+			if p != notice {
+				t.Fatalf("panics=%v attempt %d prompt = %q", panics, i, p)
+			}
+		}
+		noticeBackoff = old
+	}
+}
+
+// A retried notice is merged with results that finished meanwhile.
+func TestSubagentNoticeRetryMergesNewResults(t *testing.T) {
+	old := noticeBackoff
+	noticeBackoff = func(int) time.Duration { return 10 * time.Millisecond }
+	t.Cleanup(func() { noticeBackoff = old })
+	turn := &failTurn{failN: 1}
+	h := setup(t, turn)
+	h.a.HabilitarAvisosSubagentes()
+	h.send(t, MetSessionNovo, 1, map[string]any{"cwd": t.TempDir()})
+	waitLines(t, h.out, 1)
+
+	var mu sync.Mutex
+	texts := []string{"first", "second"}
+	fetch := func() (string, bool) {
+		mu.Lock()
+		defer mu.Unlock()
+		if len(texts) == 0 {
+			return "", false
+		}
+		t0 := texts[0]
+		texts = texts[1:]
+		return t0, true
+	}
+	h.a.AvisarSubagentes("s-deadbeef", fetch)
+	waitFor(t, func() bool { return len(turn.got()) == 2 })
+	got := turn.got()
+	if got[0] != "first" || got[1] != "first\nsecond" {
+		t.Fatalf("prompts = %q", got)
+	}
+}
