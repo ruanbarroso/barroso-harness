@@ -15,7 +15,12 @@ import (
 func runTerm(t *testing.T, ctx context.Context, args map[string]any) string {
 	t.Helper()
 	b, _ := json.Marshal(args)
-	out, err := specTerminalRun().Exec(ctx, t.TempDir(), b)
+	dir := t.TempDir()
+	// Cleanups run last-in first-out: registered after TempDir, this one runs
+	// before it, so no background job still holds the directory when it is
+	// removed (Windows refuses to delete a directory that is some process's cwd).
+	t.Cleanup(KillJobs)
+	out, err := specTerminalRun().Exec(ctx, dir, b)
 	if err != nil {
 		t.Fatal(err)
 	}
