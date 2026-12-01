@@ -137,34 +137,125 @@ func (t *screen) clickBox(row, col int) bool {
 	if row < f.boxTextRow || row >= f.boxTextRow+f.boxTextN || col < f.barCol || col > f.boxWidth {
 		return false
 	}
+	t.moveCaretToCell(row, col)
+	t.editor().ClearSelection()
+	return true
+}
+
+// moveCaretToCell puts the caret under a screen cell. Cells outside the box's
+// text rows clamp to the nearest row, which is what a drag that leaves the box
+// needs: dragging above it selects up to the first line, below it to the last.
+func (t *screen) moveCaretToCell(row, col int) {
+	f := t.frameFor()
 	v := t.boxView(max(6, t.h/3))
-	i := row - f.boxTextRow
-	if i >= len(v.segs) {
-		i = len(v.segs) - 1
+	if len(v.segs) == 0 {
+		return
 	}
+	i := clampInt(row-f.boxTextRow, 0, len(v.segs)-1)
 	s := v.segs[i]
 	e := t.editor()
 	e.row = s.row
 	e.col = clampInt(s.start+col-f.textCol, s.start, s.end)
 	e.wantCol, e.hasWantCol = e.col, true
+}
+
+// boxPress starts a mouse selection in the box: a press inside its text rows
+// moves the caret and plants the anchor there. Reports whether it was the box's.
+func (t *screen) boxPress(row, col int) bool {
+	if !t.clickBox(row, col) {
+		return false
+	}
+	e := t.editor()
+	e.selAnchor = e.absCaret()
+	t.boxDragging = true
 	return true
 }
 
+// boxDrag extends the selection while the button is held. Reports whether a box
+// drag is in progress (the conversation must not start its own selection).
+func (t *screen) boxDrag(row, col int) bool {
+	if !t.boxDragging {
+		return false
+	}
+	e := t.editor()
+	t.moveCaretToCell(row, col)
+	e.selOn = e.selAnchor != e.absCaret()
+	return true
+}
+
+// boxRelease ends a box drag. Reports whether one was in progress.
+func (t *screen) boxRelease() bool {
+	w := t.boxDragging
+	t.boxDragging = false
+	return w
+}
+
 // editKey applies a key that only edits the prompt. Reports whether name was one.
+//
+// Movement keys end a selection (Left/Right jump to its edge, the rest just
+// drop it) and their shift+ variants grow it, as in any textarea.
 func (t *screen) editKey(name string) bool {
 	e := t.editor()
 	switch name {
-	case "left", "ctrl+b":
+	case "left":
+		if !e.Collapse(false) {
+			e.Left()
+		}
+	case "right":
+		if !e.Collapse(true) {
+			e.Right()
+		}
+	case "shift+left":
+		e.Extend(e.Left)
+	case "shift+right":
+		e.Extend(e.Right)
+	case "shift+up":
+		e.Extend(func() {
+			if e.row > 0 {
+				e.Up()
+			} else {
+				e.BufferStart()
+			}
+		})
+	case "shift+down":
+		e.Extend(func() {
+			if e.row < len(e.lines)-1 {
+				e.Down()
+			} else {
+				e.BufferEnd()
+			}
+		})
+	case "shift+home":
+		e.Extend(e.LineStart)
+	case "shift+end":
+		e.Extend(e.LineEnd)
+	case "ctrl+shift+home":
+		e.Extend(e.BufferStart)
+	case "ctrl+shift+end":
+		e.Extend(e.BufferEnd)
+	case "ctrl+shift+left", "alt+shift+left":
+		e.Extend(e.WordLeft)
+	case "ctrl+shift+right", "alt+shift+right":
+		e.Extend(e.WordRight)
+	case "super+a", "ctrl+shift+a":
+		e.SelectAll()
+	case "ctrl+b":
+		e.ClearSelection()
 		e.Left()
-	case "right", "ctrl+f":
+	case "ctrl+f":
+		e.ClearSelection()
 		e.Right()
 	case "ctrl+a":
+		e.ClearSelection()
 		e.LineStart()
 	case "ctrl+e":
+		e.ClearSelection()
 		e.LineEnd()
 	case "alt+f", "ctrl+right":
+		e.ClearSelection()
 		e.WordRight()
 	case "alt+b", "ctrl+left":
+		e.ClearSelection()
 		e.WordLeft()
 	case keyBackspace:
 		e.Backspace()
