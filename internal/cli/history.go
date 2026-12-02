@@ -30,7 +30,7 @@ func persistableText(h historyEntry) (string, bool) {
 	e.toks = append([]token(nil), h.toks...)
 	e.lines = splitRunes(h.text)
 	for _, tk := range e.AllTokens() {
-		if tk.kind != tokenPasted {
+		if tk.kind != tokenPasted && tk.kind != tokenFile {
 			return "", false
 		}
 	}

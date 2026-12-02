@@ -18,7 +18,7 @@ func encodeLine(s string) string { return strings.ReplaceAll(s, "\n", lineBreakM
 func decodeLine(s string) string { return strings.ReplaceAll(s, lineBreakMark, "\n") }
 
 // tokenRe matches every attachment placeholder the box paints as a chip.
-var tokenRe = regexp.MustCompile(`\[Image \d+\]|\[Pasted ~\d+ lines?\]`)
+var tokenRe = regexp.MustCompile(`\[Image \d+\]|\[File \d+\]|\[Pasted ~\d+ lines?\]`)
 
 // editor returns the prompt buffer, creating it on first use (tests build the
 // screen as a bare literal).
@@ -302,6 +302,10 @@ func (t *screen) pasteInput(s string) {
 		t.editor().Insert(pasteText(s))
 		return
 	}
+	if paths := pastedPaths(s); paths != nil {
+		t.attachPaths(paths)
+		return
+	}
 	s = cleanPaste(s)
 	if tk := pastedSummary(s); tk != nil {
 		t.editor().AddToken(*tk)
@@ -336,7 +340,7 @@ func (t *screen) takeInput() (entry historyEntry, sent string, images []string) 
 	e := t.editor()
 	entry = historyEntry{text: e.Text(), toks: append([]token(nil), e.toks...)}
 	sent, images = e.Expand(), e.SelectTokens(tokenImage)
-	t.ed, t.imageCount, t.boxTop = newEditor(), 0, 0
+	t.ed, t.imageCount, t.fileCount, t.boxTop = newEditor(), 0, 0, 0
 	return entry, sent, images
 }
 

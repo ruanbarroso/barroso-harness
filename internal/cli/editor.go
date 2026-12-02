@@ -559,8 +559,11 @@ func (e *editor) SelectTokens(kind tokenKind) []string {
 func (e *editor) Expand() string {
 	text := e.Text()
 	for _, tk := range e.AllTokens() {
-		if tk.kind == tokenPasted {
+		switch tk.kind {
+		case tokenPasted:
 			text = strings.Replace(text, tk.text, tk.body, 1)
+		case tokenFile:
+			text = strings.Replace(text, tk.text, filePathText(tk.path), 1)
 		}
 	}
 	return text

@@ -150,6 +150,8 @@ type screen struct {
 	toastHovered bool
 	// imageCount numbers the [Image N] tokens of the current prompt.
 	imageCount int
+	// fileCount numbers the [File N] tokens of the current prompt.
+	fileCount int
 	// sentImages holds the images of lines already sent and not yet taken by
 	// the REPL, keyed by the trimmed line (see takeImages).
 	sentImages map[string][][]string
