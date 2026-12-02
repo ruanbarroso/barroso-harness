@@ -758,7 +758,7 @@ func repl(io IO, cfg *config.Config) {
 					}
 				}
 			}
-			if strings.HasPrefix(fields[0], "/") && subNotice == "" {
+			if isSlashCommand(fields[0]) && subNotice == "" {
 				// /<skill-name> [args] runs the skill; any other / is an
 				// unknown command.
 				expanded, name, ok := runtime.ExpandirSkill(cwd, request)
@@ -1012,4 +1012,11 @@ func asNotInCatalog(err error, dst **ForaDoCatalogo) bool {
 		return true
 	}
 	return false
+}
+
+// isSlashCommand reports whether the first word of a line is a /command or a
+// /skill. A word with another "/" after the first ("/Users/me/a.html") is a
+// file path, not a command: it goes to the model as ordinary text.
+func isSlashCommand(word string) bool {
+	return strings.HasPrefix(word, "/") && !strings.Contains(word[1:], "/")
 }

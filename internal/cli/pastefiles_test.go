@@ -51,3 +51,16 @@ func TestPasteFilePaths(t *testing.T) {
 		t.Fatalf("box = %q", got)
 	}
 }
+
+// A message that starts with an absolute path is text, not an unknown command.
+func TestIsSlashCommand(t *testing.T) {
+	for word, want := range map[string]bool{
+		"/help": true, "/model": true, "/": true,
+		"/Users/gabriel/Downloads/design.html": false, "/tmp/a": false,
+		"hello": false,
+	} {
+		if got := isSlashCommand(word); got != want {
+			t.Errorf("isSlashCommand(%q) = %v, want %v", word, got, want)
+		}
+	}
+}
