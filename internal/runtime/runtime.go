@@ -151,9 +151,16 @@ func stubResult(h []dealer.Mensagem, i int, freed *int) bool {
 }
 
 // contextOverflow reports whether a provider error means the request
-// exceeded the context window.
+// exceeded the context window. A body refused for size (HTTP 413,
+// payload_too_large / request_too_large) counts too: the history is what made
+// it big, and compacting it is the only thing that can get the next request
+// through. The reactive retry is bounded per turn, so a request that stays
+// too large after compaction still ends with the provider's error.
 func contextOverflow(err error) bool {
 	s := strings.ToLower(err.Error())
+	if strings.Contains(s, "payload_too_large") || strings.Contains(s, "request_too_large") {
+		return true
+	}
 	return (strings.Contains(s, "context") || strings.Contains(s, "maximum")) &&
 		(strings.Contains(s, "length") || strings.Contains(s, "tokens"))
 }
