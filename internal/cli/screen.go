@@ -186,6 +186,9 @@ type screen struct {
 	runningTools map[string]*item
 	hoverItem    int
 	rowOwner     []int
+	// itemRows and lineRows cache the wrapped rows (see wrapped).
+	itemRows map[int]*itemRows
+	lineRows map[lineKey][]string
 	pendingCmd   string
 	// pendingTaskID is a sub-agent a click asked to inspect: the key loop opens
 	// its conversation dialog.
@@ -407,7 +410,12 @@ func (t *screen) appendLocked(lines ...string) {
 	if len(lines) == 0 {
 		return
 	}
-	before := t.wrappedRows()
+	// The stay-put measurement re-wraps the transcript twice; only a view that
+	// is scrolled up needs it (a pinned one stays at offset 0 by itself).
+	before := 0
+	if t.scroll > 0 {
+		before = t.wrappedRows()
+	}
 	for _, l := range lines {
 		t.lines = append(t.lines, l)
 	}
@@ -823,7 +831,7 @@ func (t *screen) drawLocked() {
 	}
 	end := len(all) - t.scroll
 	vis := all[max(0, end-height):end]
-	t.paintTranscript(&sb, f, vis, height)
+	t.paintTranscript(&sb, f, vis, height, len(all))
 
 	// status row: "Jump to latest ↓" while the view sits above the bottom.
 	//
@@ -898,32 +906,56 @@ func (t *screen) drawLocked() {
 
 // wrapped returns the whole transcript wrapped to width (each entry already
 // colored), the way the frame shows it.
+//
+// A long conversation has thousands of lines and a frame is asked for several
+// times per input event, so nothing here may cost more than a comparison when
+// nothing changed: an item's rows are cached against a signature of every field
+// that feeds its rendering (itemSig), and a plain line's rows against the line
+// itself and the width. Only what really changed is rendered again.
 func (t *screen) wrapped(width int) []string {
-	var all []string
+	all := make([]string, 0, len(t.rowOwner)+8)
 	owner := t.rowOwner[:0]
+	if t.itemRows == nil {
+		t.itemRows = map[int]*itemRows{}
+	}
+	// Two generations of the plain-line cache: a line unseen for a whole pass
+	// is dropped, so the cache never outlives the transcript.
+	fresh := make(map[lineKey][]string, len(t.lineRows))
+	used := 0
 	for _, l := range t.lines {
 		if strings.HasPrefix(l, itemMark) {
 			it := t.itemOf(l)
 			if it == nil {
 				continue
 			}
-			hover := it.id == t.hoverItem && t.clickable(it)
-			if it.kind == "user" || it.kind == "shell" || it.kind == "block" {
-				// Boxes span the pane from the bar's column; they are sized here
-				// and never re-wrapped.
-				for _, r := range t.renderItem(it, t.conversationWidth(), hover, false) {
-					all, owner = append(all, r), append(owner, it.id)
-				}
-				continue
-			}
-			for _, r := range t.renderItem(it, width, hover, false) {
-				all, owner = append(all, "  "+r), append(owner, it.id)
+			used++
+			e := t.itemEntry(it, width)
+			for _, r := range e.rows {
+				all, owner = append(all, r), append(owner, it.id)
 			}
 			continue
 		}
-		for _, r := range wrapVis(l, width) {
+		k := lineKey{l, width}
+		rows, ok := t.lineRows[k]
+		if !ok {
+			rows = wrapVis(l, width)
+		}
+		fresh[k] = rows
+		for _, r := range rows {
 			all, owner = append(all, r), append(owner, 0)
 		}
+	}
+	t.lineRows = fresh
+	if len(t.itemRows) > 2*used+64 { // items that left the transcript
+		keep := make(map[int]*itemRows, used)
+		for _, l := range t.lines {
+			if strings.HasPrefix(l, itemMark) {
+				if it := t.itemOf(l); it != nil && t.itemRows[it.id] != nil {
+					keep[it.id] = t.itemRows[it.id]
+				}
+			}
+		}
+		t.itemRows = keep
 	}
 	t.rowOwner = owner
 	if t.partial != "" {
@@ -940,17 +972,23 @@ func (t *screen) wrapped(width int) []string {
 	return all
 }
 
+// lineKey identifies the wrapped rows of one plain transcript line.
+type lineKey struct {
+	s     string
+	width int
+}
+
 // paintTranscript paints the visible conversation rows, applying the in-app
 // selection over them. Each row is registered as a selection source, and the
 // rows that carry a collapsible Thought line are registered with their click
 // action and hover style, as OpenCode's message-parts do.
-func (t *screen) paintTranscript(sb *strings.Builder, f frame, vis []string, height int) {
+func (t *screen) paintTranscript(sb *strings.Builder, f frame, vis []string, height, total int) {
 	line := func(r int, s string) {
 		fmt.Fprintf(sb, "\033[%d;1H%s%s%s", r, bgScreen, s, escClearLine)
 	}
 	// Total wrapped lines before the window, so a mouse row maps back to the
 	// index in t.lines (which line of the transcript is on screen).
-	base := len(t.wrapped(f.paneCols-2)) - t.scroll - len(vis)
+	base := total - t.scroll - len(vis)
 	// Row 1 is the pane's top margin; the messages start on row 2.
 	for i := 0; i < height; i++ {
 		row := f.convRow + i
@@ -1350,6 +1388,14 @@ func (t *screen) sticky() bool { return t.scroll == 0 }
 // offsetFromTop is the view's position measured from the top of the transcript.
 func (t *screen) offsetFromTop() int { return t.maxScroll() - t.scroll }
 
+// scrollBy moves the view n rows towards the top (n < 0: towards the bottom)
+// measuring the transcript once; a wheel tick used to wrap it three times.
+func (t *screen) scrollBy(n int) {
+	top := t.maxScroll()
+	t.scroll = clampInt(clampInt(t.scroll, 0, top)+n, 0, top)
+	t.drawLocked()
+}
+
 // setOffset pins the view at n lines from the top. Reaching the bottom re-sticks
 // the view exactly like OpenCode's sticky scroll (and, now that sticky is derived
 // from the offset, no separate flag can fall out of step with it).
@@ -1362,8 +1408,8 @@ func (t *screen) setOffset(n int) {
 // (the top), which is a LARGER t.scroll and a smaller offset from the top.
 // Moving up un-sticks the view — the status row then shows "Jump to latest ↓"
 // and new output no longer pulls it down — and reaching the bottom re-sticks it.
-func (t *screen) scrollUp(n int)   { t.setOffset(t.offsetFromTop() - n) }
-func (t *screen) scrollDown(n int) { t.setOffset(t.offsetFromTop() + n) }
+func (t *screen) scrollUp(n int)   { t.scrollBy(n) }
+func (t *screen) scrollDown(n int) { t.scrollBy(-n) }
 
 // scrollPage moves by a fraction of the visible height: half for PgUp/PgDn
 // (OpenCode's page keys), a quarter for its "half page".
@@ -1390,17 +1436,22 @@ var mouse = mouseState{}
 // wheelScroll routes a wheel event by the column the pointer is over: the
 // sidebar scrolls its own list, everything else scrolls the transcript, at
 // OpenCode's 3 lines per tick.
-func (t *screen) wheelScroll(row, col, dir int) {
+func (t *screen) wheelScroll(row, col, dir int) { t.wheelScrollN(row, col, dir, 1) }
+
+// wheelScrollN is n merged wheel ticks: one scroll and one frame instead of n.
+func (t *screen) wheelScrollN(row, col, dir, n int) {
 	if t.panelVisible() && col > t.w-panelWidth {
-		t.panelScroll(dir)
+		for range n {
+			t.panelScroll(dir)
+		}
 		return
 	}
 	// dir is +1 for a wheel-up event: the view moves UP (older content).
 	if dir > 0 {
-		t.scrollUp(wheelLines)
+		t.scrollUp(wheelLines * n)
 		return
 	}
-	t.scrollDown(wheelLines)
+	t.scrollDown(wheelLines * n)
 }
 
 // panelScroll moves the sidebar's own offset by OpenCode's 3 lines per tick,
@@ -1631,7 +1682,12 @@ type keyEvent struct {
 	col   int
 	row   int
 	ctrl  bool
+	// n counts the wheel ticks merged into one event (0 reads as 1).
+	n int
 }
+
+// ticks is how many wheel notches the event stands for.
+func (k keyEvent) ticks() int { return max(k.n, 1) }
 
 // mouseEvent maps a decoded SGR event onto a keyEvent action, carrying the
 // cell it happened on for the dispatcher.
@@ -1768,8 +1824,10 @@ func runScreen(io IO) int {
 		_ = pr.Close()
 	}()
 
-	keys := make(chan keyEvent, 64)
-	go readKeys(bufio.NewReader(os.Stdin), keys)
+	rawKeys := make(chan keyEvent, 64)
+	go readKeys(bufio.NewReader(os.Stdin), rawKeys)
+	keys := make(chan keyEvent)
+	go coalesceKeys(rawKeys, keys)
 	tick := time.NewTicker(400 * time.Millisecond) // resize and notices
 	defer tick.Stop()
 
@@ -2154,9 +2212,9 @@ func runScreen(io IO) int {
 					}
 					switch name {
 					case "rodacima":
-						t.wheelScroll(k.row, k.col, 1)
+						t.wheelScrollN(k.row, k.col, 1, k.ticks())
 					case "rodabaixo":
-						t.wheelScroll(k.row, k.col, -1)
+						t.wheelScrollN(k.row, k.col, -1, k.ticks())
 					case "mousemove":
 						t.mouseHover(k.row, k.col)
 					case "mousedown":

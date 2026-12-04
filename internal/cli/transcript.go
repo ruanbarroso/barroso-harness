@@ -102,7 +102,10 @@ func (t *screen) itemOf(line string) *item {
 // mutate changes items in place keeping the stay-put offset, like appendLocked
 // does for new lines. Caller holds t.mu.
 func (t *screen) mutate(f func()) {
-	before := t.wrappedRows()
+	before := 0
+	if t.scroll > 0 {
+		before = t.wrappedRows()
+	}
 	f()
 	if t.scroll > 0 {
 		t.scroll = max(0, t.scroll+t.wrappedRows()-before)
@@ -129,6 +132,9 @@ func (t *screen) clickable(it *item) bool {
 	case "tool":
 		return it.failed || len(t.genericFields(it)) > 0 || it.out != ""
 	case "shell", "block":
+		if e := t.itemRows[it.id]; e != nil && e.clickKnown {
+			return e.click
+		}
 		return len(t.renderItem(it, 200, false, true)) > collapsedRows+2
 	}
 	return false
