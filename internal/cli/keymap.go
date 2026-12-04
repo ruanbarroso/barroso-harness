@@ -361,3 +361,78 @@ func keyName(k keyEvent) string {
 	}
 	return k.text
 }
+
+// coalesceKeys sits between the terminal reader and the key loop. While the
+// loop is busy drawing a frame, input piles up; replaying every queued wheel
+// tick and mouse move as a frame of its own is what made a long conversation
+// feel frozen and then "play back" the user's actions. Here consecutive wheel
+// ticks of one direction merge into a single event with a count, and
+// consecutive moves or drags keep only the latest position. Keystrokes and
+// clicks are never merged or reordered, so typing stays exact.
+func coalesceKeys(in <-chan keyEvent, out chan<- keyEvent) {
+	defer close(out)
+	var queue []keyEvent
+	for in != nil || len(queue) > 0 {
+		var send chan<- keyEvent
+		var head keyEvent
+		if len(queue) > 0 {
+			send, head = out, queue[0]
+		}
+		select {
+		case send <- head:
+			queue = queue[1:]
+		case k, ok := <-in:
+			if !ok {
+				in = nil
+				continue
+			}
+			if mergeQueued(queue, k) {
+				continue
+			}
+			queue = append(queue, k)
+		}
+	}
+}
+
+// mergeQueued folds k into the queue. A wheel tick looks back past pointer
+// moves (a moving mouse between ticks must not keep them apart); everything
+// else only merges with the last queued event.
+func mergeQueued(queue []keyEvent, k keyEvent) bool {
+	n := len(queue)
+	if n == 0 {
+		return false
+	}
+	if k.mouse && (k.action == "rodacima" || k.action == "rodabaixo") {
+		for i := n - 1; i >= 0; i-- {
+			if mergeKeys(&queue[i], k) {
+				return true
+			}
+			if q := queue[i]; !q.mouse || (q.action != "mousemove" && q.action != "mousedrag") {
+				return false
+			}
+		}
+		return false
+	}
+	return mergeKeys(&queue[n-1], k)
+}
+
+// mergeKeys folds next into prev when they are the same kind of pointer event.
+func mergeKeys(prev *keyEvent, next keyEvent) bool {
+	if !prev.mouse || !next.mouse || prev.action != next.action {
+		return false
+	}
+	switch next.action {
+	case "rodacima", "rodabaixo":
+		// The pointer decides the pane (sidebar or transcript), so only ticks
+		// on the same cell merge.
+		if prev.row != next.row || prev.col != next.col || prev.ctrl != next.ctrl {
+			return false
+		}
+		prev.n = prev.ticks() + next.ticks()
+		return true
+	case "mousemove", "mousedrag":
+		*prev = next
+		return true
+	}
+	return false
+}
