@@ -20,8 +20,9 @@ package acp
 //     session_info_update with _meta["barroso/turnEnd"] = {"state": "completed"
 //     | "failed" | "cancelled"[, "error": "..."]}.
 //
-// A client session/prompt that arrives during a self-started turn is queued:
-// it runs as soon as that turn ends (session/cancel cancels both).
+// A client session/prompt that arrives during a self-started turn goes into
+// the session's prompt queue (prompt_queue.go): it runs as soon as that turn
+// ends. session/cancel cancels the turn in flight (self-started or not).
 
 import (
 	"context"
@@ -178,6 +179,8 @@ func (a *Agente) deliverNotice(s *session, w io.Writer) bool {
 	wake := s.wake
 	a.mu.Unlock()
 	close(idle)
+	// Prompts the client sent during this turn run now, before the next notice.
+	a.startAfterAuto(s)
 	if retry {
 		a.logf("acp: sub-agent notice of session %s will be delivered again in %s", s.id, after)
 		time.AfterFunc(after, func() {

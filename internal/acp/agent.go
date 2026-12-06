@@ -83,6 +83,10 @@ type session struct {
 	cancel context.CancelFunc // nil while no turn is running
 	// idle is closed when the client turn (cancel) ends; nil while none runs.
 	idle chan struct{}
+	// queue holds the session/prompts accepted while the session was busy
+	// (prompt_queue.go); closed is set by FecharSessao. Both under Agente.mu.
+	queue  []*queuedPrompt
+	closed bool
 
 	// Sub-agent notices (subagent_notice.go): the turn the agent started on
 	// its own, its end signal, the wake-up channel of the delivery loop and
@@ -283,12 +287,12 @@ func (a *Agente) initialize(w io.Writer, req Request) error {
 	caps := map[string]any{
 		"loadSession": a.Carregar != nil,
 	}
+	meta := map[string]any{PromptQueueCap: true}
 	if a.subNotices.Load() {
-		caps["_meta"] = map[string]any{
-			SubagentNoticesCap:  true,
-			SubagentActivityCap: true,
-		}
+		meta[SubagentNoticesCap] = true
+		meta[SubagentActivityCap] = true
 	}
+	caps["_meta"] = meta
 	return a.respond(w, NovaResposta(req.ID, map[string]any{
 		"protocolVersion":   v,
 		"agentCapabilities": caps,
@@ -511,58 +515,32 @@ func (a *Agente) prompt(ctx context.Context, w io.Writer, req Request) error {
 		return WriteError(w, req.ID, CodParams, "invalid params: prompt has no text block")
 	}
 
+	q := &queuedPrompt{ctx: ctx, w: w, reqID: req.ID, text: promptText}
 	a.mu.Lock()
-	if s.cancel != nil {
+	if s.closed {
 		a.mu.Unlock()
-		return WriteError(w, req.ID, CodTurnoRodando, "turn already in progress in this session")
+		return WriteError(w, req.ID, CodErroAgente, "unknown session: "+p.SessionID)
+	}
+	// Busy = a client turn is running or the agent started one on its own
+	// (sub-agent notice). The prompt then waits in the session queue (FIFO)
+	// and its response comes when it has run. A non-empty queue on an idle
+	// session is the instant between a self-started turn ending and
+	// startAfterAuto: joining the queue keeps FIFO.
+	if s.cancel != nil || s.autoIdle != nil || len(s.queue) > 0 {
+		pos, ok := a.enqueueLocked(s, q)
+		a.mu.Unlock()
+		if !ok {
+			return WriteError(w, req.ID, CodTurnoRodando, "prompt queue of this session is full")
+		}
+		a.announceQueued(s, w, req.ID, pos)
+		return nil
 	}
 	// The turn ctx dies on session/cancel OR on the Handle ctx, whichever
 	// comes first.
-	tctx, cancel := context.WithCancel(ctx)
-	s.cancel = cancel
-	s.idle = make(chan struct{})
-	// A turn the agent started on its own (sub-agent notice) may be running:
-	// the client's prompt waits for it instead of being refused.
-	waitAuto := s.autoIdle
+	st := a.claimLocked(s, q)
 	a.mu.Unlock()
-
-	rend := &acpRenderer{a: a, w: w, session: s.id}
 	a.running.Add(1)
-	// Keepalive: the turn is long (a provider round can take minutes) and the
-	// connector gives up on 10 minutes of silence. A periodic notification —
-	// progress, not content — keeps the wire speaking while the turn runs.
-	stop := a.keepalive(rend, tctx)
-	go func() {
-		defer a.running.Done()
-		var err error
-		if waitAuto != nil {
-			select {
-			case <-waitAuto:
-			case <-tctx.Done():
-				err = tctx.Err()
-			}
-		}
-		if err == nil {
-			err = s.turn.Send(tctx, rend, s.cwd, promptText)
-		}
-		stop()
-		a.mu.Lock()
-		s.cancel = nil
-		idle := s.idle
-		s.idle = nil
-		a.mu.Unlock()
-		if idle != nil {
-			close(idle)
-		}
-		cancel()
-		if err != nil {
-			a.respond(w, NovoErro(req.ID, CodErroAgente, errorMessage(err)))
-			a.logf("acp: turn of session %s failed: %v", s.id, err)
-			return
-		}
-		a.respond(w, NovaResposta(req.ID, map[string]any{}))
-		a.logf("acp: turn of session %s completed", s.id)
-	}()
+	go a.runTurn(s, st)
 	return nil
 }
 
@@ -608,7 +586,8 @@ func errorMessage(err error) string {
 
 func (a *Agente) cancel(w io.Writer, req Request) error {
 	var p struct {
-		SessionID string `json:"sessionId"`
+		SessionID string         `json:"sessionId"`
+		Meta      map[string]any `json:"_meta"`
 	}
 	if len(req.Params) > 0 {
 		if err := json.Unmarshal(req.Params, &p); err != nil {
@@ -622,10 +601,20 @@ func (a *Agente) cancel(w io.Writer, req Request) error {
 	if !ok {
 		return WriteError(w, req.ID, CodErroAgente, "unknown session: "+p.SessionID)
 	}
+	// By default the queue survives the cancellation (prompt_queue.go): the
+	// queued prompts are separate requests and the next one starts when the
+	// cancelled turn ends. The client asks to drop them with _meta.
+	clear, _ := p.Meta[ClearQueueMeta].(bool)
 	a.mu.Lock()
 	c := s.cancel
 	auto := s.autoCancel
+	var dropped []*queuedPrompt
+	if clear {
+		dropped = s.queue
+		s.queue = nil
+	}
 	a.mu.Unlock()
+	a.discard(dropped, "queued prompt discarded by the client (session/cancel)")
 	if auto != nil {
 		auto()
 	}
