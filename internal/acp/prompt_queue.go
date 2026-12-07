@@ -20,6 +20,8 @@ package acp
 //     to run; it is the position at enqueue time) and {"state": "started",
 //     "requestId": <id>} when it leaves the queue and starts. Clients that do
 //     not know the key ignore it (same channel as the keepalive).
+//   - While it waits, the prompt keeps the wire speaking with its own
+//     "barroso/keepalive" notifications (status "running" + its requestId).
 //   - The queue is bounded (maxQueuedPrompts); beyond that the prompt gets
 //     -32001 (CodTurnoRodando), the old answer.
 //
@@ -35,6 +37,8 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"sync"
+	"time"
 )
 
 // PromptQueueCap is the _meta key advertised in agentCapabilities, used in the
@@ -56,6 +60,10 @@ type queuedPrompt struct {
 	reqID  json.RawMessage
 	text   string
 	queued bool // went through the queue (announces "started")
+	// stopWait stops the keepalive that speaks for the prompt while it waits in
+	// the queue. Set under Agente.mu right after enqueueLocked; nil if the
+	// prompt never queued.
+	stopWait func()
 }
 
 // startable is a prompt that left the queue (or arrived at an idle session)
@@ -96,6 +104,9 @@ func (a *Agente) advanceLocked(s *session) (next *startable, dropped []*queuedPr
 // discard answers each prompt with an error and releases its slot in running.
 func (a *Agente) discard(dropped []*queuedPrompt, reason string) {
 	for _, q := range dropped {
+		if q.stopWait != nil {
+			q.stopWait()
+		}
 		msg := reason
 		if msg == "" {
 			msg = errorMessage(q.ctx.Err())
@@ -117,6 +128,34 @@ func (a *Agente) enqueueLocked(s *session, q *queuedPrompt) (position int, ok bo
 	return len(s.queue), true
 }
 
+// waitKeepalive speaks for a prompt that waits in the queue: the connector gives
+// up on 10 minutes of silence, and the keepalive of the turn ahead is not the
+// prompt's own (a turn can last many minutes, and several can be ahead). It
+// is the same "barroso/keepalive" status "running" notification, plus the
+// requestId of the waiting prompt. The returned stop is idempotent.
+func (a *Agente) waitKeepalive(s *session, q *queuedPrompt) func() {
+	rend := &acpRenderer{a: a, w: q.w, session: s.id}
+	t := time.NewTicker(keepaliveInterval)
+	done := make(chan struct{})
+	var once sync.Once
+	go func() {
+		defer t.Stop()
+		for {
+			select {
+			case <-t.C:
+				rend.emit("session_info_update", map[string]any{"_meta": map[string]any{
+					"barroso/keepalive": map[string]any{"status": "running", "requestId": q.reqID},
+				}})
+			case <-done:
+				return
+			case <-q.ctx.Done():
+				return
+			}
+		}
+	}()
+	return func() { once.Do(func() { close(done) }) }
+}
+
 // announceQueued tells the client the prompt is waiting.
 func (a *Agente) announceQueued(s *session, w io.Writer, reqID json.RawMessage, position int) {
 	rend := &acpRenderer{a: a, w: w, session: s.id}
@@ -135,6 +174,9 @@ func (a *Agente) runTurn(s *session, st *startable) {
 	defer a.running.Done()
 	q := st.q
 	rend := &acpRenderer{a: a, w: q.w, session: s.id}
+	if q.stopWait != nil {
+		q.stopWait()
+	}
 	if q.queued {
 		rend.emit("session_info_update", map[string]any{"_meta": map[string]any{
 			PromptQueueCap: map[string]any{"state": "started", "requestId": q.reqID},

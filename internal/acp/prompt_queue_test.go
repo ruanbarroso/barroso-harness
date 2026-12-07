@@ -417,3 +417,81 @@ func TestQueueStressWithCancelAndClose(t *testing.T) {
 		t.Fatal("Esperar did not return after closing the session")
 	}
 }
+
+// waitKeepalive matches the keepalive a queued prompt emits for itself.
+func waitKeepalive(id string) func(line) bool {
+	return func(l line) bool {
+		if l.Params.Update.SessionUpdate != "session_info_update" || len(l.Params.Update.Meta) == 0 {
+			return false
+		}
+		var m map[string]struct {
+			RequestID json.RawMessage `json:"requestId"`
+		}
+		if json.Unmarshal(l.Params.Update.Meta, &m) != nil {
+			return false
+		}
+		k, ok := m["barroso/keepalive"]
+		return ok && string(k.RequestID) == id
+	}
+}
+
+func countLines(ls []line, f func(line) bool) int {
+	n := 0
+	for _, l := range ls {
+		if f(l) {
+			n++
+		}
+	}
+	return n
+}
+
+// A prompt waiting in the queue keeps the wire speaking with its own
+// keepalive (carrying its requestId), and stops once it starts.
+func TestQueuedPromptKeepsAlive(t *testing.T) {
+	old := keepaliveInterval
+	keepaliveInterval = 5 * time.Millisecond
+	t.Cleanup(func() { keepaliveInterval = old })
+
+	g := newGateTurn(t)
+	h, id := newQueueSession(t, g)
+	h.prompt(t, 10, id, "um")
+	g.waitStarted(t, "um")
+	h.prompt(t, 11, id, "dois")
+	waitFor(t, func() bool { return countLines(readLines(t, h.out), waitKeepalive("11")) >= 2 })
+
+	g.finish(t)
+	g.waitStarted(t, "dois")
+	time.Sleep(30 * time.Millisecond) // let a late tick, if any, land
+	n := countLines(readLines(t, h.out), waitKeepalive("11"))
+	time.Sleep(60 * time.Millisecond)
+	if after := countLines(readLines(t, h.out), waitKeepalive("11")); after != n {
+		t.Fatalf("queued keepalive kept ticking after the prompt started (%d -> %d)", n, after)
+	}
+	g.finish(t)
+	waitFor(t, func() bool { return find(readLines(t, h.out), isResponse("11")) >= 0 })
+}
+
+// A discarded queued prompt stops its keepalive too.
+func TestDiscardedQueuedPromptStopsKeepalive(t *testing.T) {
+	old := keepaliveInterval
+	keepaliveInterval = 5 * time.Millisecond
+	t.Cleanup(func() { keepaliveInterval = old })
+
+	g := newGateTurn(t)
+	h, id := newQueueSession(t, g)
+	h.prompt(t, 10, id, "um")
+	g.waitStarted(t, "um")
+	h.prompt(t, 11, id, "dois")
+	waitFor(t, func() bool { return countLines(readLines(t, h.out), waitKeepalive("11")) >= 1 })
+
+	if !h.a.FecharSessao(id) {
+		t.Fatal("session not found")
+	}
+	waitFor(t, func() bool { return find(readLines(t, h.out), isResponse("11")) >= 0 })
+	time.Sleep(30 * time.Millisecond)
+	n := countLines(readLines(t, h.out), waitKeepalive("11"))
+	time.Sleep(60 * time.Millisecond)
+	if after := countLines(readLines(t, h.out), waitKeepalive("11")); after != n {
+		t.Fatalf("keepalive of a discarded prompt kept ticking (%d -> %d)", n, after)
+	}
+}

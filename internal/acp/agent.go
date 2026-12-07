@@ -528,6 +528,10 @@ func (a *Agente) prompt(ctx context.Context, w io.Writer, req Request) error {
 	// startAfterAuto: joining the queue keeps FIFO.
 	if s.cancel != nil || s.autoIdle != nil || len(s.queue) > 0 {
 		pos, ok := a.enqueueLocked(s, q)
+		if ok {
+			// Under a.mu: the prompt cannot leave the queue before stopWait is set.
+			q.stopWait = a.waitKeepalive(s, q)
+		}
 		a.mu.Unlock()
 		if !ok {
 			return WriteError(w, req.ID, CodTurnoRodando, "prompt queue of this session is full")
