@@ -335,9 +335,9 @@ func (t *screen) frame() string {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	var sb strings.Builder
-	prev := t.out
-	t.out = &sb
+	prev, prevRows := t.out, t.prevRows
+	t.out, t.prevRows = &sb, nil // a full frame, as a fresh terminal would get
 	t.drawLocked()
-	t.out = prev
+	t.out, t.prevRows = prev, prevRows // the real terminal never saw this frame
 	return sb.String()
 }

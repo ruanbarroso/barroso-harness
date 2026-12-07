@@ -227,13 +227,13 @@ func (t *screen) drawHomeLocked(fullClear bool) {
 			fmt.Fprintf(&sb, "\033[%d;%dH%s", row, col, escShowCursor)
 		}
 		sb.WriteString(escSyncEnd)
-		fmt.Fprint(t.out, sb.String())
+		t.emitFrame(sb.String())
 		return
 	}
 	row, col := t.caretScreen(f)
 	t.promptCol = col
 	fmt.Fprintf(&sb, "\033[%d;%dH%s%s", row, col, escShowCursor, escSyncEnd)
-	fmt.Fprint(t.out, sb.String())
+	t.emitFrame(sb.String())
 }
 
 // homePlaceholders are OpenCode's home placeholder examples (routes/home.tsx).

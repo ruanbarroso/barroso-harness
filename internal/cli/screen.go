@@ -189,6 +189,8 @@ type screen struct {
 	// itemRows and lineRows cache the wrapped rows (see wrapped).
 	itemRows map[int]*itemRows
 	lineRows map[lineKey][]string
+	// prevRows is the text last written to each screen row (see emitFrame).
+	prevRows map[int]string
 	pendingCmd   string
 	// pendingTaskID is a sub-agent a click asked to inspect: the key loop opens
 	// its conversation dialog.
@@ -520,6 +522,7 @@ func (t *screen) repaintFooterLocked() {
 	fmt.Fprintf(&sb, "[%d;1H%s%s[0m", f.footerRow, bgScreen, row)
 	sb.WriteString(escSyncEnd)
 	fmt.Fprint(t.out, sb.String())
+	t.forgetRows(f.footerRow, f.footerRow)
 	t.placeCursor()
 }
 
@@ -884,7 +887,7 @@ func (t *screen) drawLocked() {
 			fmt.Fprintf(&sb, "\033[%d;%dH%s", row, col, escShowCursor)
 		}
 		sb.WriteString(escSyncEnd)
-		fmt.Fprint(t.out, sb.String())
+		t.emitFrame(sb.String())
 		return
 	}
 
@@ -901,7 +904,7 @@ func (t *screen) drawLocked() {
 		sb.WriteString(escShowCursor)
 	}
 	sb.WriteString(escSyncEnd)
-	fmt.Fprint(t.out, sb.String())
+	t.emitFrame(sb.String())
 }
 
 // wrapped returns the whole transcript wrapped to width (each entry already
@@ -1521,6 +1524,9 @@ func (t *screen) repaintHoverRegions(regions []*hitRegion) {
 	}
 	sb.WriteString(escShowCursor)
 	fmt.Fprint(t.out, sb.String())
+	for _, r := range own {
+		t.forgetRows(r.row, r.row+max(1, r.height)-1)
+	}
 	t.placeCursor()
 }
 
