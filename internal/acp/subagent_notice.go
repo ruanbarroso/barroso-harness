@@ -46,6 +46,12 @@ var noticeBackoff = func(n int) time.Duration {
 	return d
 }
 
+// noticeSourcer is implemented by a Turno that can deliver notices in the
+// middle of a turn (runtime.Session does).
+type noticeSourcer interface {
+	SetNoticeSource(fetch func() (string, bool))
+}
+
 // SubagentNoticesCap is the _meta key advertised in agentCapabilities.
 const SubagentNoticesCap = "barroso/subagentNotices"
 
@@ -77,6 +83,11 @@ func (a *Agente) AvisarSubagentes(sessionID string, fetch func() (string, bool))
 		return
 	}
 	s.fetch = fetch
+	// A turn that is running right now pulls the same notices between its
+	// tool rounds (runtime.Session.SetNoticeSource).
+	if ns, ok := s.turn.(noticeSourcer); ok {
+		ns.SetNoticeSource(fetch)
+	}
 	if s.wake == nil {
 		s.wake = make(chan struct{}, 1)
 		w := a.wire

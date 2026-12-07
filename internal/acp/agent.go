@@ -927,6 +927,13 @@ func (r *acpRenderer) Pensando() {
 	})
 }
 
+// Entregue is runtime.RendererSteer: text that joined the conversation in the
+// middle of the turn (a sub-agent notice). The client gets the same
+// user_message_chunk it gets for a notice turn the agent starts on its own.
+func (r *acpRenderer) Entregue(text string) {
+	r.emit("user_message_chunk", map[string]any{"content": map[string]any{"type": "text", "text": text}})
+}
+
 // Tokens is deliberately silent: see the type comment.
 func (r *acpRenderer) Tokens(int, int, time.Duration, bool) {}
 

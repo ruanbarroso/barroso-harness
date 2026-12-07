@@ -374,3 +374,71 @@ func TestSubagentNoticeRetryMergesNewResults(t *testing.T) {
 		t.Fatalf("prompts = %q", got)
 	}
 }
+
+// midTurn is a Turno that, like runtime.Session, pulls notices between its
+// own rounds. Its first turn blocks until released, then asks for the notice.
+type midTurn struct {
+	recTurn
+	src      func() (string, bool)
+	released chan struct{}
+}
+
+func (m *midTurn) SetNoticeSource(f func() (string, bool)) {
+	m.mu.Lock()
+	m.src = f
+	m.mu.Unlock()
+}
+
+func (m *midTurn) Send(ctx context.Context, rend runtime.Renderer, cwd, prompt string) error {
+	m.mu.Lock()
+	m.prompts = append(m.prompts, prompt)
+	n := len(m.prompts)
+	m.mu.Unlock()
+	if n == 1 {
+		close(m.started)
+		select {
+		case <-m.released:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+		m.mu.Lock()
+		src := m.src
+		m.mu.Unlock()
+		if src != nil {
+			if text, ok := src(); ok {
+				rend.(runtime.RendererSteer).Entregue(text)
+			}
+		}
+	}
+	rend.Resposta("ok")
+	return nil
+}
+
+// A result that finishes while the client's turn runs is handed to that turn
+// and shown to the client once; the end of the turn starts no extra notice turn.
+func TestSubagentNoticeDeliveredInsideRunningTurnStartsNoExtraTurn(t *testing.T) {
+	turn := &midTurn{recTurn: recTurn{started: make(chan struct{})}, released: make(chan struct{})}
+	h := setup(t, turn)
+	h.a.HabilitarAvisosSubagentes()
+	h.send(t, MetSessionNovo, 1, map[string]any{"cwd": t.TempDir()})
+	waitLines(t, h.out, 1)
+	h.send(t, MetPrompt, 2, map[string]any{"sessionId": "s-deadbeef", "prompt": []map[string]any{{"type": "text", "text": "work"}}})
+	<-turn.started
+
+	h.a.AvisarSubagentes("s-deadbeef", onceFetch(notice))
+	time.Sleep(50 * time.Millisecond)
+	close(turn.released)
+	waitFor(t, func() bool { return strings.Contains(h.out.String(), `"id":2`) })
+	time.Sleep(100 * time.Millisecond)
+
+	if got := turn.got(); len(got) != 1 || got[0] != "work" {
+		t.Fatalf("prompts = %q (the notice must not start its own turn)", got)
+	}
+	out := h.out.String()
+	if n := strings.Count(out, `"sessionUpdate":"user_message_chunk"`); n != 1 {
+		t.Fatalf("user_message_chunk count = %d:\n%s", n, out)
+	}
+	if strings.Contains(out, TurnEndMeta) {
+		t.Fatalf("no self-started turn expected:\n%s", out)
+	}
+}
