@@ -671,38 +671,6 @@ func TestPromptMalformedParamsIsInvalidParams(t *testing.T) {
 	}
 }
 
-func TestPromptWithTurnAlreadyRunningReturns32001(t *testing.T) {
-	// One in-flight turn per session: the ACP protocol does not queue. The
-	// second prompt gets an explicit error instead of waiting indefinitely.
-	f := newBlockingTurn()
-	h := setup(t, f)
-	h.send(t, MetSessionNovo, 2, map[string]any{"cwd": "."})
-	ls := waitLines(t, h.out, 1)
-	id := ls[0].Result["sessionId"].(string)
-
-	h.send(t, MetPrompt, 3, map[string]any{
-		"sessionId": id,
-		"prompt":    []map[string]string{{"type": "text", "text": "first"}},
-	})
-	select {
-	case <-f.started:
-	case <-time.After(2 * time.Second):
-		t.Fatal("first turn did not start")
-	}
-
-	h.send(t, MetPrompt, 4, map[string]any{
-		"sessionId": id,
-		"prompt":    []map[string]string{{"type": "text", "text": "second"}},
-	})
-	ls = waitLines(t, h.out, 2)
-	if ls[1].Error == nil || ls[1].Error.Code != CodTurnoRodando {
-		t.Fatalf("concurrent prompt should give -32001, got %+v", ls[1])
-	}
-	if string(ls[1].ID) != "4" {
-		t.Fatalf("the error should reference the rejected prompt's id, got %s", ls[1].ID)
-	}
-}
-
 func TestPromptWithTurnErrorReturns32000(t *testing.T) {
 	f := &fakeTurn{started: make(chan struct{}), err: errors.New("provider 502")}
 	h := setup(t, f)

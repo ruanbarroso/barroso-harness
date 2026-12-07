@@ -418,7 +418,7 @@ Session tabs (strip/rail), vertical-tab resize, terminal panes & pane resize, pl
 | 55 | `ctrl+c` empty prompt = exit immediately | exists but differs | bh needs 2 presses (bh's is safer; decide) |
 | 56 | `ctrl+d` = delete forward / exit when empty | exists but differs | bh: exit always |
 | 57 | `ctrl+u` delete to line start | exists but differs | bh clears all |
-| 58 | Enter while busy = steer (no cancel); queued dock | exists but differs | bh cancels the turn |
+| 58 | Enter while busy = steer (no cancel); queued dock | exists but differs | bh cancels the turn in the TUI/REPL; over ACP (`bh -acp`) a prompt sent while busy is queued per session (FIFO) and runs when the turn ends, it is no longer rejected with -32001 |
 | 59 | History ↑/↓ only at text start/end | exists but differs | bh always |
 | 60 | Home screen (logo + centered prompt max 75 + footer) | missing — implement | |
 | 61 | Copy last message `<leader>y`, timeline `<leader>g` | missing — implement | |

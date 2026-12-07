@@ -32,7 +32,7 @@ const (
 	CodMetodo       = -32601 // method not found
 	CodParams       = -32602 // invalid params
 	CodInterno      = -32603 // internal error
-	CodTurnoRodando = -32001 // agent: a turn is already in flight in this session
+	CodTurnoRodando = -32001 // agent: session prompt queue is full (a busy session queues prompts); session/load of a busy session
 	CodErroAgente   = -32000 // agent: turn failure / cancellation
 	CodTransitorio  = -32002 // agent: session exists but could not be read now (db lock); retry the same id
 )
