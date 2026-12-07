@@ -52,6 +52,9 @@ func (g *Gerente) persistTask(t *Tarefa, withPrompt bool) {
 	}
 	if withPrompt {
 		p["prompt"] = limitConversationText(t.Prompt)
+		if t.Modelo != "" {
+			p["model"] = t.Modelo
+		}
 	}
 	g.persist(EventoTarefa, p)
 }
@@ -89,8 +92,8 @@ func (g *Gerente) Pendentes() int {
 // It returns how many tasks now wait for delivery.
 func (g *Gerente) Restaurar(regs []Registro) int {
 	type rec struct {
-		id, prompt, state, errText, result string
-		delivered                          bool
+		id, prompt, model, state, errText, result string
+		delivered                                 bool
 	}
 	recs := map[string]*rec{}
 	var order []string
@@ -102,6 +105,7 @@ func (g *Gerente) Restaurar(regs []Registro) int {
 			Error  string `json:"error"`
 			Result string `json:"result"`
 			Prompt string `json:"prompt"`
+			Model  string `json:"model"`
 			IDs    string `json:"ids"`
 		}
 		if json.Unmarshal([]byte(r.Payload), &p) != nil {
@@ -126,6 +130,9 @@ func (g *Gerente) Restaurar(regs []Registro) int {
 			if p.Prompt != "" {
 				c.prompt = p.Prompt
 			}
+			if p.Model != "" {
+				c.model = p.Model
+			}
 		case EventoEntregue:
 			for _, id := range strings.Split(p.IDs, ",") {
 				if c := recs[strings.TrimSpace(id)]; c != nil {
@@ -147,7 +154,7 @@ func (g *Gerente) Restaurar(regs []Registro) int {
 		if c.delivered || g.tasks[id] != nil {
 			continue
 		}
-		t := &Tarefa{ID: id, Prompt: c.prompt, Criada: now, Resultado: c.result}
+		t := &Tarefa{ID: id, Prompt: c.prompt, Modelo: c.model, Criada: now, Resultado: c.result}
 		switch c.state {
 		case Completed, Failed, Cancelled:
 			t.Estado, t.Erro = c.state, c.errText

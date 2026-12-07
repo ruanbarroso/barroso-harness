@@ -301,11 +301,18 @@ func (a *Agente) initialize(w io.Writer, req Request) error {
 func (a *Agente) newSession(w io.Writer, req Request) error {
 	var p struct {
 		CWD string `json:"cwd"`
+		// Model is an extension: a model id (same provider) for this session
+		// only, instead of the agent's default. Sub-agents inherit it.
+		Model string `json:"model"`
 	}
 	if len(req.Params) > 0 {
 		if err := json.Unmarshal(req.Params, &p); err != nil {
 			return WriteError(w, req.ID, CodParams, "invalid params: "+err.Error())
 		}
+	}
+	cfg, err := runtime.ResolveModel(context.Background(), a.cfg, p.Model, a.Catalogo)
+	if err != nil {
+		return WriteError(w, req.ID, CodParams, err.Error())
 	}
 	cwd := p.CWD
 	if cwd == "" {
@@ -318,7 +325,7 @@ func (a *Agente) newSession(w io.Writer, req Request) error {
 			cwd = "."
 		}
 	}
-	turn, id := a.Fabrica(a.cfg)
+	turn, id := a.Fabrica(cfg)
 	a.mu.Lock()
 	// An id collision is unlikely (32 bits), but a repeated id would overwrite
 	// a live session; spinning until a free one is found is cheap.

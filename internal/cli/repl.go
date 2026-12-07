@@ -107,6 +107,9 @@ func RunInteractive(io IO) int {
 	return 0
 }
 
+// ModelOverride is the model asked with `bh -model`: this run only, never saved.
+var ModelOverride string
+
 func run(io IO) error {
 	io.Reader() // initialize the buffer BEFORE any read: the IO copies
 	// passed to Onboarding/repl must share the same *bufio.Reader,
@@ -135,6 +138,13 @@ func run(io IO) error {
 		headerTUI(io.Out, Versao)
 	} else {
 		banner(io.Out)
+	}
+	if ModelOverride != "" {
+		c, err := runtime.ResolveModel(context.Background(), cfg, ModelOverride, nil)
+		if err != nil {
+			return err
+		}
+		cfg = c
 	}
 	repl(io, &cfg)
 	return nil

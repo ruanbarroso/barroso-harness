@@ -26,8 +26,11 @@ import (
 // noticeSweep is how often undelivered sub-agent results are re-announced.
 const noticeSweep = 20 * time.Second
 
-func serveACP() {
+func serveACP(model string) {
 	cfg, err := config.Load()
+	if err == nil {
+		cfg, err = runtime.ResolveModel(context.Background(), cfg, model, nil)
+	}
 	if err != nil {
 		// A config failure goes to stderr (the protocol log), never to stdout —
 		// the wire is still the server's os.Stdout.

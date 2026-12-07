@@ -161,6 +161,11 @@ type Config struct {
 	// only in memory: Save never sees it, so the env never leaks to disk.
 	envOverride *Provider
 
+	// modelOverride remembers the saved model when this process runs with
+	// another one (bh -model, an ACP session/new model): Save keeps writing the
+	// saved model, so a one-off choice never becomes the default. See ComModeloSessao.
+	modelOverride *modelOverride
+
 	// SearchURL is an optional SearXNG endpoint with the JSON API enabled.
 	// When set, websearch tries it FIRST; empty does not disable anything —
 	// search goes to the hosted providers and then DuckDuckGo lite.
@@ -369,6 +374,44 @@ func (c *Config) SelecionarProvider(name string, window int) {
 	}
 }
 
+// ComModelo returns a copy of c using model id. The context window follows the
+// catalog value given (0 = unknown); a manual window is never overwritten.
+func (c Config) ComModelo(id string, window int) Config {
+	c.Model = id
+	if c.JanelaSource == FonteManual && c.Janela > 0 {
+		return c
+	}
+	if window > 0 {
+		c.Janela, c.JanelaSource = window, FonteCatalogo
+	} else {
+		c.Janela, c.JanelaSource = 0, ""
+	}
+	return c
+}
+
+type modelOverride struct {
+	use          string // the model this process runs with
+	model        string // saved model
+	janela       int
+	janelaSource string
+}
+
+// ComModeloSessao is ComModelo for a model chosen for THIS run only: Save keeps
+// writing the previously saved model and window while the model is still the
+// chosen one. Choosing another model afterwards (/model) saves normally.
+func (c Config) ComModeloSessao(id string, window int) Config {
+	if id == "" || id == c.Model {
+		return c
+	}
+	orig := c.modelOverride
+	if orig == nil {
+		orig = &modelOverride{model: c.Model, janela: c.Janela, janelaSource: c.JanelaSource}
+	}
+	c = c.ComModelo(id, window)
+	c.modelOverride = &modelOverride{use: id, model: orig.model, janela: orig.janela, janelaSource: orig.janelaSource}
+	return c
+}
+
 // Faltas lists what is missing for the config to be ready (used in
 // actionable messages; never contains the key).
 func (c Config) Faltas() []string {
@@ -548,6 +591,9 @@ func (c Config) Save() error {
 		return err
 	}
 	c.Home = dir
+	if o := c.modelOverride; o != nil && c.Model == o.use {
+		c.Model, c.Janela, c.JanelaSource = o.model, o.janela, o.janelaSource
+	}
 	b, err := json.MarshalIndent(c, "", "  ")
 	if err != nil {
 		return err
