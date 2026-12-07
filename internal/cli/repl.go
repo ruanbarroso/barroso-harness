@@ -726,6 +726,9 @@ func repl(io IO, cfg *config.Config) {
 					errorFmt(io.ErrOut, "error", err)
 					continue
 				}
+				// The session keeps its own copy of the config and dealer:
+				// without this, the next turn still goes to the old model.
+				sess.Configure(*cfg)
 			} else if err := selectModel(io, cfg); err == errUnchanged {
 				okFmt(io.Out, "model unchanged: "+cfg.Model)
 				continue

@@ -481,3 +481,26 @@ func TestReplProtocolRegisteredAndKeptByProviderSwitch(t *testing.T) {
 		t.Fatalf("new provider must start on the default: %q", cfg.ProtocoloAtivo())
 	}
 }
+
+// After /model <id> in the middle of a conversation, the NEXT request must go
+// to the new model (the session used to keep the dealer of the old one).
+func TestReplModelSwitchAppliesToNextRequest(t *testing.T) {
+	srv, seen, _ := smokeServer(t, `{"data":[
+		{"id":"model-a","input":["text"],"context_length":250000},
+		{"id":"model-b","input":["text"],"context_length":250000}]}`)
+	defer srv.Close()
+	readyConfig(t, srv.URL+"/v1", "fake-key", "model-a")
+
+	io, _, errOut := bridgeIO(t, "first\n/model model-b\nsecond\n/exit\n")
+	if code := RunInteractive(io); code != 0 {
+		t.Fatalf("exit %d: %s", code, errOut)
+	}
+	var got []string
+	for _, req := range *seen {
+		m, _ := req["model"].(string)
+		got = append(got, m)
+	}
+	if len(got) != 2 || got[0] != "model-a" || got[1] != "model-b" {
+		t.Fatalf("models used per request = %v, want [model-a model-b]", got)
+	}
+}
