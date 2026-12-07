@@ -111,6 +111,7 @@ type Tarefa struct {
 	TerminadaEm time.Time
 	Resultado   string
 	Erro        string
+	Modelo      string // model the task runs with (the parent's unless the launch asked for another)
 
 	gen   int       // run generation: a resumed task (Mensagem) starts a new one
 	sinal time.Time // last sign of life from the child (any event); see watch
@@ -278,8 +279,9 @@ type Gerente struct {
 	seq     int
 	running int
 
-	childCfg config.Config   // config inherited by ALL tasks (provider/model/key)
-	parent   context.Context // long-lived context; see Vincular
+	childCfg config.Config          // config inherited by ALL tasks (provider/model/key)
+	catalog  runtime.CatalogFetcher // test seam for model validation; nil = dealer.Modelos
+	parent   context.Context        // long-lived context; see Vincular
 
 	// onFinish is called (outside the lock) whenever a task completes, fails
 	// or is cancelled: that is how the parent learns without polling status.
@@ -551,6 +553,37 @@ func limitConversationText(text string) string {
 // starts running right away and Spawn never blocks. Returns the deterministic
 // id (t1, t2, …).
 func (g *Gerente) Spawn(ctx context.Context, request string) (string, error) {
+	return g.spawn(ctx, request, nil)
+}
+
+// ConfigFilha returns the configuration tasks inherit (the parent's).
+func (g *Gerente) ConfigFilha() config.Config {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.childCfg
+}
+
+// ResolverModelo returns the inherited configuration switched to model id (same
+// provider), validated against the provider's catalog. An empty id is the
+// parent's own model. Call it BEFORE SpawnCom so a bad id fails the launch
+// instead of a task.
+func (g *Gerente) ResolverModelo(ctx context.Context, id string) (config.Config, error) {
+	g.mu.Lock()
+	fetch := g.catalog
+	g.mu.Unlock()
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return runtime.ResolveModel(ctx, g.ConfigFilha(), id, fetch)
+}
+
+// SpawnCom is Spawn with an explicit configuration for this one task (see
+// ResolverModelo): the sub-agent runs on another model of the same provider.
+func (g *Gerente) SpawnCom(ctx context.Context, request string, cfg config.Config) (string, error) {
+	return g.spawn(ctx, request, &cfg)
+}
+
+func (g *Gerente) spawn(ctx context.Context, request string, override *config.Config) (string, error) {
 	if strings.TrimSpace(request) == "" {
 		return "", fmt.Errorf("empty prompt")
 	}
@@ -559,9 +592,12 @@ func (g *Gerente) Spawn(ctx context.Context, request string) (string, error) {
 		ctx = g.parent
 	}
 	cfg := g.childCfg
+	if override != nil {
+		cfg = *override
+	}
 	cwd := g.cwd
 	g.seq++
-	t := &Tarefa{ID: fmt.Sprintf("t%d", g.seq), Prompt: request, Estado: Queued, Criada: time.Now()}
+	t := &Tarefa{ID: fmt.Sprintf("t%d", g.seq), Prompt: request, Estado: Queued, Criada: time.Now(), Modelo: cfg.Model}
 	g.tasks[t.ID] = t
 	g.order = append(g.order, t.ID)
 	id := t.ID
@@ -598,7 +634,7 @@ func (g *Gerente) Spawn(ctx context.Context, request string) (string, error) {
 	childCtx, cancel := context.WithCancel(ctx)
 	t.ctx = childCtx
 	t.cancel = cancel
-	cfg, cwd = g.childCfg, g.cwd
+	cwd = g.cwd
 	t.sess = runtime.NewSession(cfg)
 	t.sess.ClearHistory()
 	// ONE conversation identity per task, kept across its requests and

@@ -14,7 +14,6 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"os"
 	"path/filepath"
 	"regexp"
 	"sort"
@@ -553,13 +552,13 @@ func userParts(text string, images []string, inline bool) []contentPart {
 			imgs = append(imgs, contentPart{Type: "image_url", ImageURL: &imageURL{URL: "data:image/png;base64," + imageEstimateStandIn}})
 			continue
 		}
-		data, err := os.ReadFile(path)
+		data, mime, err := loadImage(path)
 		if err != nil {
 			notes = append(notes, fmt.Sprintf("[Image %s: %s (file missing, not attached)]", labels[i], path))
 			continue
 		}
 		notes = append(notes, fmt.Sprintf("[Image %s: %s]", labels[i], path))
-		url := "data:" + imageMime(path) + ";base64," + base64.StdEncoding.EncodeToString(data)
+		url := "data:" + mime + ";base64," + base64.StdEncoding.EncodeToString(data)
 		imgs = append(imgs, contentPart{Type: "image_url", ImageURL: &imageURL{URL: url}})
 	}
 	full := text

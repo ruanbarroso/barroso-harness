@@ -65,6 +65,12 @@ type Session struct {
 	muInbox sync.Mutex
 	inbox   []Steer
 
+	// notices is asked at the same safe boundary for text the host wants the
+	// model to see now (finished sub-agents, ended background jobs). See
+	// SetNoticeSource.
+	muNotices sync.Mutex
+	notices   func() (string, bool)
+
 	// day is the date the system prompt shows, fixed at the session's first
 	// request: a prompt that changed at midnight would drop the provider's
 	// prompt cache for the rest of a long session.
@@ -101,6 +107,32 @@ func (s *Session) AddSteer(m Steer) {
 	s.muInbox.Lock()
 	s.inbox = append(s.inbox, m)
 	s.muInbox.Unlock()
+}
+
+// SetNoticeSource registers where the running turn pulls host notices from.
+// fetch returns the text of what finished since the last call (and marks it
+// delivered); ok=false means nothing new. The turn calls it after every tool
+// round, before the next request, so a sub-agent that finished while the
+// parent was working reaches the model in the same turn instead of waiting
+// for the turn to end. Safe from any goroutine; nil removes the source.
+func (s *Session) SetNoticeSource(fetch func() (string, bool)) {
+	s.muNotices.Lock()
+	s.notices = fetch
+	s.muNotices.Unlock()
+}
+
+func (s *Session) takeNotice() (string, bool) {
+	s.muNotices.Lock()
+	fetch := s.notices
+	s.muNotices.Unlock()
+	if fetch == nil {
+		return "", false
+	}
+	text, ok := fetch()
+	if !ok || strings.TrimSpace(text) == "" {
+		return "", false
+	}
+	return text, true
 }
 
 // TakeInbox returns and clears the messages not delivered to a turn.
@@ -999,13 +1031,6 @@ func (s *Session) SendWithImages(ctx context.Context, r Renderer, cwd, prompt st
 		results = loop.blockedResults(verdict, round.Tools, results)
 		working = append(working, turn...)
 		working = append(working, results...)
-		// Images opened with read reach the model as images: the tool result
-		// only names the file, and a user message right after the round's
-		// results carries it (tool messages cannot hold images).
-		if imgs := readImages(results); len(imgs) > 0 {
-			working = append(working, dealer.Mensagem{Role: "user", Conteudo: readImagesNote, Images: imgs})
-			s.record("user_message", map[string]any{"role": "user", "content": readImagesNote, "images": imgs})
-		}
 		// Warn steers, block refused the repeats above, stop ends the turn.
 		switch verdict {
 		case loopContinue:
@@ -1058,6 +1083,16 @@ func (s *Session) SendWithImages(ctx context.Context, r Renderer, cwd, prompt st
 				rs.Entregue(m.Text)
 			}
 		}
+		// Results of work that finished while this turn ran (sub-agents, jobs)
+		// join here too: the model must not keep saying "waiting for X" about
+		// something that already ended.
+		if text, ok := s.takeNotice(); ok {
+			working = append(working, dealer.Mensagem{Role: "user", Conteudo: text})
+			s.record("user_message", map[string]any{"role": "user", "content": text, "notice": true})
+			if rs, ok := r.(RendererSteer); ok {
+				rs.Entregue(text)
+			}
+		}
 	}
 }
 
@@ -1070,22 +1105,6 @@ func toolSchemas(list []tools.Spec) []map[string]any {
 		})
 	}
 	return schemas
-}
-
-// readImages returns the image paths that read results in the round asked to
-// attach (tools.ImageAttached).
-func readImages(results []dealer.Mensagem) []string {
-	var paths []string
-	for _, m := range results {
-		if m.IsErro || m.ToolName != "read" || !strings.HasPrefix(m.Conteudo, tools.ImageAttached) {
-			continue
-		}
-		rest := strings.TrimPrefix(m.Conteudo, tools.ImageAttached)
-		if end := strings.Index(rest, "]\n"); end > 0 {
-			paths = append(paths, rest[:end])
-		}
-	}
-	return paths
 }
 
 // toolOutcome is one executed call of a round.
@@ -1124,6 +1143,7 @@ func (s *Session) runRound(ctx context.Context, r Renderer, list []tools.Spec, c
 	outcomes := make([]toolOutcome, len(calls))
 	av, live := r.(RendererAoVivo)
 	liveID := func(i int) string { return strconv.Itoa(i) + "/" + calls[i].ID }
+	vision := s.visionFunc()
 	run := func(i int) {
 		call := calls[i]
 		start := time.Now()
@@ -1135,6 +1155,7 @@ func (s *Session) runRound(ctx context.Context, r Renderer, list []tools.Spec, c
 			id := liveID(i)
 			cctx = tools.WithOutput(ctx, func(chunk string) { av.ToolSaida(id, chunk) })
 		}
+		cctx = tools.WithVision(cctx, vision)
 		output, execErr := runTool(cctx, list, cwd, call)
 		o := toolOutcome{call: call, output: output, dur: time.Since(start)}
 		if execErr != nil {

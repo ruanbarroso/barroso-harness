@@ -81,7 +81,7 @@ func TestCompactHistorySkipsSyntheticUserMessages(t *testing.T) {
 			{Role: "assistant", Conteudo: "old answer"},
 			{Role: "user", Conteudo: "current request"},
 			{Role: "tool_call", ToolID: "r1", ToolName: "read", ToolArgs: `{"path":"a.png"}`},
-			{Role: "tool_result", ToolID: "r1", ToolName: "read", Conteudo: tools.ImageAttached + "a.png]\n"},
+			{Role: "tool_result", ToolID: "r1", ToolName: "read", Conteudo: "[image] a.png]\n"},
 			{Role: "user", Conteudo: synthetic, Images: []string{"a.png"}},
 			{Role: "tool_call", ToolID: "c1", ToolName: "context_compact", ToolArgs: `{"state":"x"}`},
 			{Role: "tool_result", ToolID: "c1", ToolName: "context_compact", Conteudo: "ok"},
@@ -249,7 +249,7 @@ func TestReduceTurnKeepsGapWithTheFollowingUnit(t *testing.T) {
 	}
 	h := []dealer.Mensagem{{Role: "user", Conteudo: "request"}}
 	h = append(h, u("u1", strings.Repeat("a", 900))...)
-	h = append(h, u("u2", tools.ImageAttached+"x.png\n")...)
+	h = append(h, u("u2", "[image] x.png\n")...)
 	h = append(h, dealer.Mensagem{Role: "user", Conteudo: readImagesNote, Images: []string{"x.png"}})
 	h = append(h, u("u3", strings.Repeat("c", 900))...)
 

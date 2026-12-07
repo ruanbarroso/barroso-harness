@@ -66,6 +66,17 @@ func spawnSpec(g *Gerente, prefix string) tools.Spec {
 					"items":       map[string]any{"type": "string"},
 					"description": "one complete, self-contained instruction per sub-agent; N items = N sub-agents in parallel",
 				},
+				"model": map[string]any{
+					"type": "string",
+					"description": "optional model id (same provider) for ALL sub-agents of this call. Omit it to use your own model, " +
+						"which is the right default; set it only when the user asked for a specific model or the task clearly calls for one",
+				},
+				"models": map[string]any{
+					"type":  "array",
+					"items": map[string]any{"type": "string"},
+					"description": "optional, one model id per entry of prompts (same order; \"\" = your own model). " +
+						"Use it to give only some sub-agents a different model. Overrides model for the entries it fills",
+				},
 			},
 			"required": []string{"prompts"},
 		},
@@ -73,21 +84,43 @@ func spawnSpec(g *Gerente, prefix string) tools.Spec {
 			var c struct {
 				Prompt  string   `json:"prompt"`
 				Prompts []string `json:"prompts"`
+				Model   string   `json:"model"`
+				Models  []string `json:"models"`
 			}
 			if err := json.Unmarshal(raw, &c); err != nil {
 				return "", fmt.Errorf("invalid input: %w", err)
 			}
-			var requests []string
+			if len(c.Models) > len(c.Prompts) {
+				return "", fmt.Errorf("models has %d entries but prompts has %d: give one model per prompt (\"\" = your own)", len(c.Models), len(c.Prompts))
+			}
+			var requests, wanted []string
 			if strings.TrimSpace(c.Prompt) != "" {
 				requests = append(requests, c.Prompt)
+				wanted = append(wanted, strings.TrimSpace(c.Model))
 			}
-			for _, p := range c.Prompts {
-				if strings.TrimSpace(p) != "" {
-					requests = append(requests, p)
+			for i, p := range c.Prompts {
+				if strings.TrimSpace(p) == "" {
+					continue
 				}
+				m := strings.TrimSpace(c.Model)
+				if i < len(c.Models) && strings.TrimSpace(c.Models[i]) != "" {
+					m = strings.TrimSpace(c.Models[i])
+				}
+				requests = append(requests, p)
+				wanted = append(wanted, m)
 			}
 			if len(requests) == 0 {
 				return "", fmt.Errorf("provide prompts (or prompt)")
+			}
+			// Validate every model BEFORE launching anything: a bad id fails
+			// the whole call (and does not use up the turn's single launch).
+			cfgs := make([]config.Config, len(requests))
+			for i, m := range wanted {
+				cfg, err := g.ResolverModelo(ctx, m)
+				if err != nil {
+					return "", err
+				}
+				cfgs[i] = cfg
 			}
 			// One launch per turn. With no tool to wait, the model once
 			// launched "dummy" sub-agents just to pass the time; a second call
@@ -98,10 +131,10 @@ func spawnSpec(g *Gerente, prefix string) tools.Spec {
 					"telling the user — the results arrive on their own in a new turn")
 			}
 			var ids []string
-			for _, p := range requests {
+			for i, p := range requests {
 				// nil ctx: the task lives in the manager's long-lived context,
 				// not the turn's — the turn may end and the sub-agent keeps going.
-				id, err := g.Spawn(nil, p)
+				id, err := g.SpawnCom(nil, p, cfgs[i])
 				if err != nil {
 					return "", err
 				}
@@ -169,6 +202,9 @@ func (g *Gerente) statusReport() string {
 	for i := range fotos {
 		t := &fotos[i]
 		fmt.Fprintf(&sb, "%s %s %s", t.ID, t.Estado, ageText(now, t))
+		if t.Modelo != "" {
+			fmt.Fprintf(&sb, " [%s]", t.Modelo)
+		}
 		if !short {
 			fmt.Fprintf(&sb, " | %s", lastActivity(t))
 		}

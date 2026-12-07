@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/ruanbarroso/barroso-harness/internal/config"
+	"github.com/ruanbarroso/barroso-harness/internal/dealer"
 	"github.com/ruanbarroso/barroso-harness/internal/runtime"
 )
 
@@ -1268,5 +1269,40 @@ func TestNoPhasesMarkerWhenTheTurnDoesNotReportThem(t *testing.T) {
 	waitLines(t, h.out, 3)
 	if strings.Contains(h.out.String(), "barroso/phases") {
 		t.Fatalf("unexpected phases marker:\n%s", h.out.String())
+	}
+}
+
+// session/new accepts an optional "model": the session runs on it, validated
+// against the provider catalog; a bad id is an invalid-params error.
+func TestSessionNewModelOverride(t *testing.T) {
+	var got []string
+	var mu sync.Mutex
+	a := Novo(config.Padrao())
+	a.Catalogo = func(context.Context, string, string) ([]dealer.CatalogModel, error) {
+		return []dealer.CatalogModel{{ID: "big"}, {ID: config.ZenModel}}, nil
+	}
+	a.Fabrica = func(c config.Config) (Turno, string) {
+		mu.Lock()
+		defer mu.Unlock()
+		got = append(got, c.Model)
+		return newFakeTurn(), "s-model"
+	}
+	a.RegistrarLog(func(string) {})
+	out := &pipe{}
+	pr, pw := io.Pipe()
+	defer pw.Close()
+	go func() { _ = a.Handle(context.Background(), pr, out) }()
+	for i, m := range []string{"big", "nope"} {
+		b, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": 20 + i, "method": MetSessionNovo, "params": map[string]any{"cwd": ".", "model": m}})
+		_, _ = pw.Write(append(b, '\n'))
+	}
+	ls := waitLines(t, out, 2)
+	mu.Lock()
+	defer mu.Unlock()
+	if len(got) != 1 || got[0] != "big" {
+		t.Fatalf("factory models = %v", got)
+	}
+	if ls[1].Error == nil {
+		t.Fatalf("unknown model should fail: %+v", ls[1])
 	}
 }

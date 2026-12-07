@@ -4,12 +4,12 @@ An agent harness written in **Go** from scratch: a single binary, no third-party
 
 - **Permanent YOLO execution**: tools run without approval prompts, allowlists or allow/ask/deny. Technical limits (timeout, output cap, cancellation) are operational — not permissions.
 - **Configurable provider** following the **OpenAI Responses API** by default (`base_url` + key + model), with Chat Completions fallback only when the Responses endpoint is unavailable.
-- **Interactive session** with an in-memory transcript and the commands `/model`, `/effort`, `/provider`, `/new`, `/resume`, `/save`, `/update`, `/help`, `/exit`. In a terminal, output uses an ANSI-256 palette and glyphs (`▶` tool, `✗` error, `✓` ok, `◆` guardrail) with a live status line and a per-turn token footer; in a pipe/`-p` it emits raw text, with no escapes.
+- **Interactive session** with an in-memory transcript and the commands `/model`, `/effort`, `/protocol`, `/provider`, `/new`, `/resume`, `/save`, `/rename`, `/context`, `/skills`, `/tasks`, `/mcps`, `/update`, `/help`, `/exit`. In a terminal, output uses an ANSI-256 palette and glyphs (`▶` tool, `✗` error, `✓` ok, `◆` guardrail) with a live status line and a per-turn token footer; in a pipe/`-p` it emits raw text, with no escapes.
 - **`BARROSO.md`** becomes the system instruction: from the project directory (and its parents) and/or the global one at `~/.barroso-harness/BARROSO.md`.
 - **Context with a guardrail**: a budget per model window, an estimator calibrated by the real `usage`, and monotonic proactive/reactive compaction. Each turn's transcript is only committed after a complete round.
 - **Persistent sessions** in append-only SQLite (`sessions.db`), with `/resume` and blobs for large tool results.
-- **Built-in tools**: `shell` (`cmd /C` on Windows, `bash -c` elsewhere), `read`, `write`, `append`, `copy`, `list`, `grep` (pure-Go regex content search), `glob` (`**` file patterns, newest first) and `edit` (exact string replacement, CRLF-aware). Independent tool calls of one round run in parallel; rounds that touch the catalog or session (`mcp_add`, `context_write`, `subagent`, ...) run sequentially.
-- **Subsystems**: MCP (stdio and streamable HTTP), skills (`SKILL.md`), `webfetch`/`websearch`, async subagents (`subagent`/`subagent_status`/`subagent_result`, with no recursive delegation) and **ACP** (`bh -acp`) for editors.
+- **Built-in tools**: `shell` (`cmd /C` on Windows, `bash -c` elsewhere), `read`, `write`, `append`, `copy`, `list`, `grep` (pure-Go regex content search), `glob` (`**` file patterns, newest first), `edit` and `edit_many` (exact string replacement, CRLF-aware; `edit_many` applies several edits across files atomically). `shell` can also run in the background (`shell_output`, `shell_kill`). Independent tool calls of one round run in parallel; rounds that touch the catalog or session (`mcp_add`, `context_write`, `subagent`, ...) run sequentially.
+- **Subsystems**: MCP (stdio and streamable HTTP), skills (`SKILL.md`), `webfetch`/`websearch`, async subagents (`subagent`/`subagent_status`, with no recursive delegation; each one can run on its own model, see [Choosing the model](#choosing-the-model)) and **ACP** (`bh -acp`) for editors.
 - **Self-update from the CLI**: `/update` downloads, verifies the SHA256 and installs the newest release.
 - **Installation and recipes**: https://harness.barroso.tec.br
 
@@ -35,8 +35,12 @@ The active key, base URL, provider and model are stored locally in `~/.barroso-h
 ```bash
 bh                                  # REPL (fresh install already on OpenCode Zen)
 bh -p "list the files and tell me what you see"  # one non-interactive turn; uses the saved config
+bh -model barroso-chat              # REPL on another model of the same provider, for this run only
+bh -p "..." -model barroso-chat     # same, non-interactive
+bh -stats 5                         # cache/latency metrics of the latest 5 sessions (or of the ids given as arguments)
 bh -version
 bh -init
+bh -acp                             # ACP server over stdio (see below)
 ```
 
 **Answer-only output.** With `BH_FINAL_ONLY=1` (exactly `1`; any other value is ignored), the plain renderer used by `bh -p` and by the REPL when stdout is a pipe prints only the model's answer on stdout. The `[tool ...]` log lines and the echoed command are dropped. Run notices (`[guardrail]`, `[protocol]`, `[output limit]`) still appear, on stderr, so `bh -p ... > answer.txt` stays clean without hiding problems. The variable is read once when the renderer is created. The TUI and ACP modes are not affected.
@@ -58,7 +62,11 @@ In-session commands:
 /protocol              shows the preferred protocol (default: Responses; Chat fallback only if the Responses endpoint is unavailable)
 /protocol responses    prefer Responses; falls back to Chat only if that endpoint is unavailable
 /protocol chat         force Chat Completions (aliases: chat, completions, chat_completions)
-/new                   clears the session transcript (new conversation, config intact)
+/new                   starts a new session on the home screen (the current one stays in /resume)
+/resume                lists recent sessions and resumes one
+/save [title]          titles the current session and saves the log
+/rename <name>         renames the current session (tab and panel)
+/mcps                  MCP servers and their status
 /update                downloads and installs the newest release from the channel
 /skills                lists the skills; /<name> [args] runs one
 /tasks                 lists the sub-agents; in the full-screen TUI (also ctrl+x a) choosing one opens its live conversation
@@ -68,6 +76,15 @@ In-session commands:
 /help
 /exit                  also /quit
 ```
+
+### Choosing the model
+
+The model comes from `config.json` (`/model` saves the switch). Two ways to use another one **without touching the saved config**:
+
+- **`bh -model <id>`** applies to this run only (REPL, `-p` and `-acp`). The id must exist in the active provider's catalog; otherwise `bh` exits before opening the TUI and lists the available ids. It is also the default model of the sub-agents the session launches.
+- **Per sub-agent.** The `subagent` tool accepts, besides `prompts[]`, `model` (one id for every sub-agent of the call) and `models[]` (one id per prompt, same order; `""` = the parent's model, and an entry overrides `model`). Ask for it in the conversation ("run this review on `barroso-chat`"); with neither, sub-agents inherit the parent's model. Every id is validated against the catalog **before** anything is launched, so a typo fails the call without using up the turn's single launch. `subagent_status` shows the model of each sub-agent (`[model]`), and it is persisted with the task.
+
+Overrides stay on the same provider and never write `config.json`.
 
 ### `/update`
 
@@ -107,6 +124,8 @@ bh -acp
 
 `stdout` is the protocol wire — no banner or log on it; diagnostics go to `stderr`. Methods: `initialize`, `session/new`, `session/prompt`, `session/cancel` and the `session/update` notification (including `tool_call`, so the client can render tools in real time).
 
+`session/new` accepts an optional `model` (a catalog id of the active provider) that applies to that session and to its sub-agents without changing the saved config. An unknown id is `-32602` with the available ids. `bh -acp -model <id>` sets the default for every session of the process; the per-session `model` wins.
+
 `session/new` returns a `sessionId` that is **always filled in** and stores the session in the same `sessions.db` as the REPL - a conversation started in an editor can be resumed in the terminal with `/resume`. Each session gets the same subsystem wiring (MCP, sub-agents) that the REPL builds, so the client sees the full tool catalog, and the child never gets `subagent` (delegation is not recursive).
 
 **Prompt queue.** A `session/prompt` that arrives while the session is busy (a client turn, or a turn the agent started for a sub-agent notice) is not rejected: it joins a FIFO queue of that session (up to 32; beyond that, `-32001`) and runs by itself when the turn ahead ends. Its response is deferred like any other prompt's: it arrives when that prompt's turn ends, so existing clients need no change. `initialize` advertises `agentCapabilities._meta["barroso/promptQueue"]=true`; the agent then emits a `session_info_update` with `_meta["barroso/promptQueue"]` = `{"state":"queued","requestId":<id>,"position":N,"depth":N}` when the prompt is queued and `{"state":"started","requestId":<id>}` when it starts (clients that do not know the key ignore it). While it waits, the prompt keeps the wire alive with its own `_meta["barroso/keepalive"]` = `{"status":"running","requestId":<id>}`, so a connector that times out on silence does not give up on a prompt stuck behind long turns. `session/cancel` stops only the running turn and keeps the queue (the next prompt starts right after); `session/cancel` with `params._meta["barroso/clearQueue"]=true` also drops it. Dropped prompts, and the queue of a session closed with `FecharSessao`, are answered with `-32000`. Details in `internal/acp/prompt_queue.go`.
@@ -142,7 +161,7 @@ go vet ./... && go test ./... && go build ./...
 
 Releases are automatic: push to `main` → `deploy.barroso.tec.br` webhook → binaries published as a release (no GitHub Actions — the account forbids them; the contract is `.deploy/release.json`).
 
-## ## Wire: the opencode client contract
+## Wire: the opencode client contract
 
 Every dealer request — catalog or inference, any gateway — speaks the **official opencode client dialect** (`internal/dealer/zen.go`, measured against the zen free tier's gate). Nothing gates on the configured provider: the harness always presents itself as that client.
 
@@ -190,6 +209,10 @@ Each compaction is stored in `sessions.db` with the policy that produced it, and
 - Hooks run in parallel, keep the configuration order in the output and are capped at 10,000 chars in total. Any other failure, a missing command or the timeout (10 s by default) skips the hook; the turn goes on.
 - The context goes to the model in a `<hook-context>` block and stays in the history (it is resent on later turns until a compaction). Screen, session title, `/resume` and `session/load` show only what you typed.
 - A timeout kills the hook's whole process tree (process group on POSIX, Job Object on Windows), and on Windows no console window opens.
+
+## Tool disclosure
+
+`"tool_disclosure"` in `config.json` controls how the tool schemas are sent: `auto` (default) sends everything until the schemas pass ~8k tokens, then switches to progressive; `full` sends every tool in every request; `progressive` keeps MCP and management tools behind `tool_search`/`tool_call`.
 
 ## Parallel tool calls
 

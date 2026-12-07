@@ -36,6 +36,7 @@ func main() {
 		initFlag    = flag.Bool("init", false, "create the data directory in ~/.barroso-harness without overwriting files")
 		acpFlag     = flag.Bool("acp", false, "serve the ACP protocol (JSON-RPC 2.0) over stdio for an editor/client")
 		versionFlag = flag.Bool("version", false, "print the version")
+		modelFlag   = flag.String("model", "", "model id for this run only (same provider; not saved). Also the default for sub-agents of the session")
 		statsFlag   = flag.Int("stats", 0, "print cache/latency metrics of the latest N sessions (or of the session ids given as arguments)")
 	)
 	flag.Parse()
@@ -61,18 +62,28 @@ func main() {
 		return
 	}
 	if flag.NArg() > 0 && *prompt == "" {
-		fmt.Fprintln(os.Stderr, "usage: bh [-p \"prompt\"] [-acp] [-init] [-version] [-stats N [session...]]")
+		fmt.Fprintln(os.Stderr, "usage: bh [-p \"prompt\"] [-model id] [-acp] [-init] [-version] [-stats N [session...]]")
 		os.Exit(2)
 	}
 	if *acpFlag {
-		serveACP()
+		serveACP(*modelFlag)
 		return
 	}
 	if *prompt == "" {
+		// Fail before the screen takes over the terminal.
+		if *modelFlag != "" {
+			if cfg, err := config.Load(); err == nil && cfg.Pronta() {
+				if _, err := runtime.ResolveModel(context.Background(), cfg, *modelFlag, nil); err != nil {
+					fmt.Fprintln(os.Stderr, "error:", err)
+					os.Exit(1)
+				}
+			}
+		}
+		cli.ModelOverride = *modelFlag
 		os.Exit(cli.RunInteractive(cli.IO{In: os.Stdin, Out: os.Stdout, ErrOut: os.Stderr}))
 	}
 	sessionID := ""
-	if err := Executar(os.Stdout, *prompt, &sessionID); err != nil {
+	if err := ExecutarComModelo(os.Stdout, *prompt, *modelFlag, &sessionID); err != nil {
 		fmt.Fprintln(os.Stderr, "error:", err)
 		os.Exit(1)
 	}
@@ -98,8 +109,17 @@ func isTerminal(w io.Writer) bool {
 // `session:` line). Subsystem wiring (MCP, sub-agents) is best-effort too: a
 // failing server does not abort the turn; the warning goes to stderr.
 func Executar(out io.Writer, prompt string, sessionID *string) error {
+	return ExecutarComModelo(out, prompt, "", sessionID)
+}
+
+// ExecutarComModelo is Executar on another model of the saved provider (empty =
+// the saved one). The choice is for this run only.
+func ExecutarComModelo(out io.Writer, prompt, model string, sessionID *string) error {
 	cfg, err := config.Load()
 	if err != nil {
+		return err
+	}
+	if cfg, err = runtime.ResolveModel(context.Background(), cfg, model, nil); err != nil {
 		return err
 	}
 	cwd, err := os.Getwd()

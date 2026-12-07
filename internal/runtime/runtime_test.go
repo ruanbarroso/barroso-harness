@@ -204,15 +204,3 @@ func TestPruneReachesTailInShortConversation(t *testing.T) {
 		t.Fatal("a deficit above everything but the latest result cannot be covered")
 	}
 }
-
-func TestReadImagesOnlyFromRead(t *testing.T) {
-	results := []historyMessage{
-		{Role: "tool_result", ToolName: "read", Conteudo: tools.ImageAttached + "/tmp/a.png]\nPNG image"},
-		{Role: "tool_result", ToolName: "shell", Conteudo: tools.ImageAttached + "/tmp/b.png]\nfake"},
-		{Role: "tool_result", ToolName: "read", IsErro: true, Conteudo: tools.ImageAttached + "/tmp/c.png]\n"},
-	}
-	got := readImages(results)
-	if len(got) != 1 || got[0] != "/tmp/a.png" {
-		t.Fatalf("want only /tmp/a.png, got %v", got)
-	}
-}
