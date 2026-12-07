@@ -999,13 +999,6 @@ func (s *Session) SendWithImages(ctx context.Context, r Renderer, cwd, prompt st
 		results = loop.blockedResults(verdict, round.Tools, results)
 		working = append(working, turn...)
 		working = append(working, results...)
-		// Images opened with read reach the model as images: the tool result
-		// only names the file, and a user message right after the round's
-		// results carries it (tool messages cannot hold images).
-		if imgs := readImages(results); len(imgs) > 0 {
-			working = append(working, dealer.Mensagem{Role: "user", Conteudo: readImagesNote, Images: imgs})
-			s.record("user_message", map[string]any{"role": "user", "content": readImagesNote, "images": imgs})
-		}
 		// Warn steers, block refused the repeats above, stop ends the turn.
 		switch verdict {
 		case loopContinue:
@@ -1072,22 +1065,6 @@ func toolSchemas(list []tools.Spec) []map[string]any {
 	return schemas
 }
 
-// readImages returns the image paths that read results in the round asked to
-// attach (tools.ImageAttached).
-func readImages(results []dealer.Mensagem) []string {
-	var paths []string
-	for _, m := range results {
-		if m.IsErro || m.ToolName != "read" || !strings.HasPrefix(m.Conteudo, tools.ImageAttached) {
-			continue
-		}
-		rest := strings.TrimPrefix(m.Conteudo, tools.ImageAttached)
-		if end := strings.Index(rest, "]\n"); end > 0 {
-			paths = append(paths, rest[:end])
-		}
-	}
-	return paths
-}
-
 // toolOutcome is one executed call of a round.
 type toolOutcome struct {
 	call   dealer.ToolChamada
@@ -1124,6 +1101,7 @@ func (s *Session) runRound(ctx context.Context, r Renderer, list []tools.Spec, c
 	outcomes := make([]toolOutcome, len(calls))
 	av, live := r.(RendererAoVivo)
 	liveID := func(i int) string { return strconv.Itoa(i) + "/" + calls[i].ID }
+	vision := s.visionFunc()
 	run := func(i int) {
 		call := calls[i]
 		start := time.Now()
@@ -1135,6 +1113,7 @@ func (s *Session) runRound(ctx context.Context, r Renderer, list []tools.Spec, c
 			id := liveID(i)
 			cctx = tools.WithOutput(ctx, func(chunk string) { av.ToolSaida(id, chunk) })
 		}
+		cctx = tools.WithVision(cctx, vision)
 		output, execErr := runTool(cctx, list, cwd, call)
 		o := toolOutcome{call: call, output: output, dur: time.Since(start)}
 		if execErr != nil {

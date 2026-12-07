@@ -258,19 +258,23 @@ func specFileRead() Spec {
 			"Prefer one larger read over many small slices: read the WHOLE file when it is reasonably sized " +
 			"(a few thousand lines); for very large files use offset (first line, 1-based) and limit, " +
 			"e.g. around a line found with grep. The result states the delivered range and the total line count. " +
-			"Images (PNG, JPEG, GIF, WebP) are attached to the conversation so you can see them; other binary files are refused.",
+			"Images (PNG, JPEG, GIF, WebP) are read by a separate vision call and the result is the answer to `prompt`: " +
+			"say exactly what you need from the image (describe, transcribe text, measure, compare...). The image itself never enters this conversation; " +
+			"if the call fails you get an error and can retry with another prompt, resize or convert the file, or take another approach. Other binary files are refused.",
 		Schema: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
 				"path":   map[string]any{"type": "string"},
+				"prompt": map[string]any{"type": "string", "description": "for images: what you want to know about the image"},
 				"offset": map[string]any{"type": "integer", "description": "first line to read (1-based)"},
 				"limit":  map[string]any{"type": "integer", "description": "maximum number of lines in this read"},
 			},
 			"required": []string{"path"},
 		},
-		Exec: func(_ context.Context, cwd string, raw json.RawMessage) (string, error) {
+		Exec: func(ctx context.Context, cwd string, raw json.RawMessage) (string, error) {
 			var c struct {
 				Path   string `json:"path"`
+				Prompt string `json:"prompt"`
 				Offset int    `json:"offset"`
 				Limit  int    `json:"limit"`
 			}
@@ -292,7 +296,7 @@ func specFileRead() Spec {
 				if len(b) > maxImageBytes {
 					return "", fmt.Errorf("%s is a %s image of %d bytes, above the %d-byte limit for attaching images", c.Path, mime, len(b), maxImageBytes)
 				}
-				return ImageAttached + p + "]\n" + fmt.Sprintf("%s image, %d bytes. It is attached to the conversation right after this result, so you can see it.", mime, len(b)), nil
+				return readImage(ctx, c.Path, p, mime, len(b), c.Prompt)
 			}
 			if isBinary(b) {
 				return "", fmt.Errorf("%s is a binary file (%d bytes, %s); read only shows text — inspect it with shell (file, strings, xxd) if you need to", c.Path, len(b), http.DetectContentType(b))
@@ -323,10 +327,6 @@ func specFileRead() Spec {
 		},
 	}
 }
-
-// ImageAttached starts the result of a read on an image file; the runtime
-// attaches the path that follows (up to "]") as an image to the conversation.
-const ImageAttached = "[image attached: "
 
 // maxImageBytes caps an image attached by read (providers reject large data URLs).
 const maxImageBytes = 10 << 20
