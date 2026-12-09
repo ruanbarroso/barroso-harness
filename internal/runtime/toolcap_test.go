@@ -164,3 +164,77 @@ func TestResumeCapsOversizedLoggedResult(t *testing.T) {
 		t.Fatalf("resumed result not capped: %d messages, %d bytes", len(h), len(h[0].Conteudo))
 	}
 }
+
+func TestShrinkPromptCutsOversizedUserMessageKeepingHeadAndTail(t *testing.T) {
+	big := "HEAD-ASK\n" + strings.Repeat("jenkins console line\n", 60000) + "TAIL-ERROR\n"
+	h := []dealer.Mensagem{
+		{Role: "user", Conteudo: "old small request"},
+		{Role: "assistant", Conteudo: "ok"},
+		{Role: "user", Conteudo: big},
+	}
+	want := len(big) / 2
+	got := shrinkPrompt(h, want)
+	if got == nil {
+		t.Fatal("shrinkPrompt returned nil")
+	}
+	m := got[2].Conteudo
+	if len(big)-len(m) < want {
+		t.Fatalf("freed %d, wanted %d", len(big)-len(m), want)
+	}
+	if !strings.HasPrefix(m, "HEAD-ASK") || !strings.HasSuffix(m, "TAIL-ERROR\n") || !strings.Contains(m, "session_retrieve") {
+		t.Fatalf("head/tail/note lost: %q ... %q", m[:20], m[len(m)-20:])
+	}
+	if got[0].Conteudo != "old small request" || h[2].Conteudo != big {
+		t.Fatal("input mutated or older messages touched")
+	}
+	if len(m) < promptKeepFloor {
+		t.Fatalf("cut below the floor: %d", len(m))
+	}
+}
+
+func TestShrinkPromptNilWhenNothingToCut(t *testing.T) {
+	h := []dealer.Mensagem{{Role: "user", Conteudo: strings.Repeat("x", 20<<10)}}
+	if shrinkPrompt(h, 1<<20) != nil {
+		t.Fatal("must return nil when the floor leaves the deficit uncovered")
+	}
+	if shrinkPrompt(h, 0) != nil {
+		t.Fatal("must return nil without a deficit")
+	}
+}
+
+// Zoe, 2026-12-09: the FIRST message of a conversation was a pasted Jenkins
+// log of ~583k tokens in a 250k window. No history to compact, no tool result
+// to cut: the turn died with "request does not fit". It must now complete,
+// with the model receiving the message cut (start and end kept).
+func TestHugePromptDoesNotKillTheTurn(t *testing.T) {
+	big := "[Pipeline] Start\n" + strings.Repeat("[2026-12-09T13:53:16.910Z] [WS-CLEANUP] Deleting project workspace...\n", 30000) + "Finished: FAILURE\n"
+	var sent int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Messages []map[string]any `json:"messages"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		for _, m := range req.Messages {
+			if s, _ := m["content"].(string); strings.Contains(s, "Finished: FAILURE") {
+				sent = len(s)
+				if !strings.HasPrefix(s, "[Pipeline] Start") || !strings.Contains(s, "guardrail cut it") {
+					t.Errorf("cut prompt lost its head or note")
+				}
+			}
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		b, _ := json.Marshal(map[string]any{"choices": []map[string]any{{"delta": map[string]any{"content": "relatório"}, "finish_reason": "stop"}}})
+		_, _ = w.Write([]byte("data: " + string(b) + "\n\ndata: [DONE]\n\n"))
+	}))
+	defer srv.Close()
+
+	cfg := chatTestConfig(srv.URL, "fake", "k")
+	cfg.Janela = 100_000
+	s := NewSession(cfg)
+	if err := s.Send(context.Background(), RendererDe(&strings.Builder{}), t.TempDir(), big); err != nil {
+		t.Fatalf("turn failed: %v", err)
+	}
+	if sent == 0 || sent >= len(big) {
+		t.Fatalf("provider got %d bytes of a %d-byte prompt", sent, len(big))
+	}
+}

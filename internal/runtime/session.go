@@ -712,6 +712,24 @@ func (s *Session) SendWithImages(ctx context.Context, r Renderer, cwd, prompt st
 					})
 					continue
 				}
+				// Still nothing: the weight is in what the user sent (a pasted
+				// log, a whole file). Cut the message itself, start and end
+				// kept; the full text stays in the log.
+				if shrunk := shrinkPrompt(working, s.est.Bytes(ev.TokensEntrada+ev.TokensSaida-s.config.Janela)); shrunk != nil {
+					before := historyBytes(working)
+					working = shrunk
+					floor = 0
+					compacted = true
+					r.Guardrail(true)
+					s.record(eventCompaction, map[string]any{
+						"politica":     policy(s.config.PoliticaContexto),
+						"tipo":         "corte_prompt",
+						"ciclo":        cycle,
+						"bytes_antes":  before,
+						"bytes_depois": historyBytes(working),
+					})
+					continue
+				}
 				return fmt.Errorf("guardrail: request does not fit (%s) and pruning did not free enough", ev.Veredito())
 			}
 			r.Guardrail(true)
