@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -165,39 +167,44 @@ func TestResumeCapsOversizedLoggedResult(t *testing.T) {
 	}
 }
 
-func TestShrinkPromptCutsOversizedUserMessageKeepingHeadAndTail(t *testing.T) {
+func TestSpillPromptsSavesWholeTextToFileAndLeavesShortNote(t *testing.T) {
 	big := "HEAD-ASK\n" + strings.Repeat("jenkins console line\n", 60000) + "TAIL-ERROR\n"
 	h := []dealer.Mensagem{
 		{Role: "user", Conteudo: "old small request"},
 		{Role: "assistant", Conteudo: "ok"},
-		{Role: "user", Conteudo: big},
+		{Role: "user", Conteudo: big, HookContext: "ctx"},
 	}
-	want := len(big) / 2
-	got := shrinkPrompt(h, want)
+	dir := t.TempDir()
+	got := spillPrompts(h, len(big)/2, dir)
 	if got == nil {
-		t.Fatal("shrinkPrompt returned nil")
+		t.Fatal("spillPrompts returned nil")
 	}
-	m := got[2].Conteudo
-	if len(big)-len(m) < want {
-		t.Fatalf("freed %d, wanted %d", len(big)-len(m), want)
+	note := got[2].Conteudo
+	if len(note) > 1024 {
+		t.Fatalf("note should be short, got %d bytes", len(note))
 	}
-	if !strings.HasPrefix(m, "HEAD-ASK") || !strings.HasSuffix(m, "TAIL-ERROR\n") || !strings.Contains(m, "session_retrieve") {
-		t.Fatalf("head/tail/note lost: %q ... %q", m[:20], m[len(m)-20:])
+	files, _ := filepath.Glob(filepath.Join(dir, "prompt-*.txt"))
+	if len(files) != 1 || !strings.Contains(note, files[0]) {
+		t.Fatalf("note %q does not reference the saved file %v", note, files)
 	}
-	if got[0].Conteudo != "old small request" || h[2].Conteudo != big {
-		t.Fatal("input mutated or older messages touched")
+	saved, err := os.ReadFile(files[0])
+	if err != nil || string(saved) != big {
+		t.Fatalf("saved file is not the full prompt (err=%v, %d of %d bytes)", err, len(saved), len(big))
 	}
-	if len(m) < promptKeepFloor {
-		t.Fatalf("cut below the floor: %d", len(m))
+	if got[0].Conteudo != "old small request" || h[2].Conteudo != big || got[2].HookContext != "ctx" {
+		t.Fatal("input mutated, older messages touched or hook context lost")
+	}
+	if again := spillPrompts(h, len(big)/2, dir); again == nil || again[2].Conteudo != note {
+		t.Fatal("a repeated spill must reuse the same file and note")
 	}
 }
 
-func TestShrinkPromptNilWhenNothingToCut(t *testing.T) {
+func TestSpillPromptsNilWhenNothingToMove(t *testing.T) {
 	h := []dealer.Mensagem{{Role: "user", Conteudo: strings.Repeat("x", 20<<10)}}
-	if shrinkPrompt(h, 1<<20) != nil {
-		t.Fatal("must return nil when the floor leaves the deficit uncovered")
+	if spillPrompts(h, 1<<20, t.TempDir()) != nil {
+		t.Fatal("must return nil when no message is large enough to cover the deficit")
 	}
-	if shrinkPrompt(h, 0) != nil {
+	if spillPrompts(h, 0, t.TempDir()) != nil {
 		t.Fatal("must return nil without a deficit")
 	}
 }
@@ -205,21 +212,20 @@ func TestShrinkPromptNilWhenNothingToCut(t *testing.T) {
 // Zoe, 2026-12-09: the FIRST message of a conversation was a pasted Jenkins
 // log of ~583k tokens in a 250k window. No history to compact, no tool result
 // to cut: the turn died with "request does not fit". It must now complete,
-// with the model receiving the message cut (start and end kept).
+// with the model receiving a short note and the full text saved in a file.
 func TestHugePromptDoesNotKillTheTurn(t *testing.T) {
+	tmp := t.TempDir()
+	t.Setenv("TMPDIR", tmp)
 	big := "[Pipeline] Start\n" + strings.Repeat("[2026-12-09T13:53:16.910Z] [WS-CLEANUP] Deleting project workspace...\n", 30000) + "Finished: FAILURE\n"
-	var sent int
+	var sentNote string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var req struct {
 			Messages []map[string]any `json:"messages"`
 		}
 		_ = json.NewDecoder(r.Body).Decode(&req)
 		for _, m := range req.Messages {
-			if s, _ := m["content"].(string); strings.Contains(s, "Finished: FAILURE") {
-				sent = len(s)
-				if !strings.HasPrefix(s, "[Pipeline] Start") || !strings.Contains(s, "guardrail cut it") {
-					t.Errorf("cut prompt lost its head or note")
-				}
+			if s, _ := m["content"].(string); strings.Contains(s, "saved in full to") {
+				sentNote = s
 			}
 		}
 		w.Header().Set("Content-Type", "text/event-stream")
@@ -234,7 +240,14 @@ func TestHugePromptDoesNotKillTheTurn(t *testing.T) {
 	if err := s.Send(context.Background(), RendererDe(&strings.Builder{}), t.TempDir(), big); err != nil {
 		t.Fatalf("turn failed: %v", err)
 	}
-	if sent == 0 || sent >= len(big) {
-		t.Fatalf("provider got %d bytes of a %d-byte prompt", sent, len(big))
+	if sentNote == "" || len(sentNote) > 1024 {
+		t.Fatalf("provider should get a short note, got %d bytes", len(sentNote))
+	}
+	files, _ := filepath.Glob(filepath.Join(tmp, "barroso-harness", "prompts", "prompt-*.txt"))
+	if len(files) != 1 {
+		t.Fatalf("expected one saved prompt, got %v", files)
+	}
+	if saved, _ := os.ReadFile(files[0]); string(saved) != big {
+		t.Fatalf("saved prompt differs from the original (%d of %d bytes)", len(saved), len(big))
 	}
 }

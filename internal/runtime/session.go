@@ -713,9 +713,9 @@ func (s *Session) SendWithImages(ctx context.Context, r Renderer, cwd, prompt st
 					continue
 				}
 				// Still nothing: the weight is in what the user sent (a pasted
-				// log, a whole file). Cut the message itself, start and end
-				// kept; the full text stays in the log.
-				if shrunk := shrinkPrompt(working, s.est.Bytes(ev.TokensEntrada+ev.TokensSaida-s.config.Janela)); shrunk != nil {
+				// log, a whole file). Move the message to a file and leave a
+				// short note with its path; nothing the user wrote is lost.
+				if shrunk := spillPrompts(working, s.est.Bytes(ev.TokensEntrada+ev.TokensSaida-s.config.Janela), promptDir()); shrunk != nil {
 					before := historyBytes(working)
 					working = shrunk
 					floor = 0
@@ -723,7 +723,7 @@ func (s *Session) SendWithImages(ctx context.Context, r Renderer, cwd, prompt st
 					r.Guardrail(true)
 					s.record(eventCompaction, map[string]any{
 						"politica":     policy(s.config.PoliticaContexto),
-						"tipo":         "corte_prompt",
+						"tipo":         "prompt_em_arquivo",
 						"ciclo":        cycle,
 						"bytes_antes":  before,
 						"bytes_depois": historyBytes(working),
