@@ -9,7 +9,7 @@ An agent harness written in **Go** from scratch: a single binary, no third-party
 - **Context with a guardrail**: a budget per model window, an estimator calibrated by the real `usage`, and monotonic proactive/reactive compaction. Each turn's transcript is only committed after a complete round.
 - **Persistent sessions** in append-only SQLite (`sessions.db`), with `/resume` and blobs for large tool results.
 - **Built-in tools**: `shell` (`cmd /C` on Windows, `bash -c` elsewhere), `read`, `write`, `append`, `copy`, `list`, `grep` (pure-Go regex content search), `glob` (`**` file patterns, newest first), `edit` and `edit_many` (exact string replacement, CRLF-aware; `edit_many` applies several edits across files atomically). `shell` can also run in the background (`shell_output`, `shell_kill`). Independent tool calls of one round run in parallel; rounds that touch the catalog or session (`mcp_add`, `context_write`, `subagent`, ...) run sequentially.
-- **Subsystems**: MCP (stdio and streamable HTTP), skills (`SKILL.md`), `webfetch`/`websearch`, async subagents (`subagent`/`subagent_status`, with no recursive delegation; each one can run on its own model, see [Choosing the model](#choosing-the-model)) and **ACP** (`bh -acp`) for editors.
+- **Subsystems**: MCP (stdio and streamable HTTP), skills (`SKILL.md`), `webfetch`/`websearch`, async subagents (`subagent`/`subagent_status`/`subagent_cancel`, with no recursive delegation; each one can run on its own model, see [Choosing the model](#choosing-the-model)) and **ACP** (`bh -acp`) for editors.
 - **Self-update from the CLI**: `/update` downloads, verifies the SHA256 and installs the newest release.
 - **Installation and recipes**: https://harness.barroso.tec.br
 

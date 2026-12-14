@@ -2,6 +2,7 @@ package subagent
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"strings"
 	"testing"
@@ -152,5 +153,34 @@ func TestOneLineCollapsesAndTruncates(t *testing.T) {
 	got := oneLine(errors.New(strings.Repeat("x", 500)))
 	if !strings.HasSuffix(got, "…") || len(got) > 310 {
 		t.Fatalf("long error not truncated: len %d", len(got))
+	}
+}
+
+func TestCancelToolStopsQueuedAndRefusesUnknownAndFinished(t *testing.T) {
+	g := Novo(Config{Nome: "task"})
+	g.Vincular(context.Background())
+	spec := cancelSpec(g, "task")
+	if spec.Name != "task_cancel" {
+		t.Fatalf("name = %q", spec.Name)
+	}
+	run := func(args string) (string, error) {
+		return spec.Exec(context.Background(), "", json.RawMessage(args))
+	}
+	if _, err := run(`{}`); err == nil {
+		t.Fatal("empty id should fail")
+	}
+	if _, err := run(`{"id":"t99"}`); err == nil {
+		t.Fatal("unknown id should fail")
+	}
+	manualTask(g, "t1", Completed)
+	if out, err := run(`{"id":"t1"}`); err != nil || !strings.Contains(out, "nothing to cancel") {
+		t.Fatalf("finished: %q %v", out, err)
+	}
+	manualTask(g, "t3", Queued)
+	if out, err := run(`{"id":"t3"}`); err != nil || !strings.Contains(out, "cancel requested") {
+		t.Fatalf("queued: %q %v", out, err)
+	}
+	if cp, _ := g.snapshot("t3"); cp.Estado != Cancelled {
+		t.Fatalf("t3 = %s", cp.Estado)
 	}
 }

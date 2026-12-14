@@ -186,10 +186,10 @@ func TestSpawnRunsAndResultReturnsWithoutDelegationTools(t *testing.T) {
 	for _, s := range specs {
 		byName[s.Name] = s
 	}
-	if len(byName) != 3 {
-		t.Fatalf("expected 3 tools, got %d", len(specs))
+	if len(byName) != 4 {
+		t.Fatalf("expected 4 tools, got %d", len(byName))
 	}
-	for _, name := range []string{"task", "task_status", "task_result"} {
+	for _, name := range []string{"task", "task_status", "task_cancel", "task_result"} {
 		if _, ok := byName[name]; !ok {
 			t.Fatalf("tool %q missing from the catalog: %v", name, keys(byName))
 		}
@@ -501,11 +501,11 @@ func hasBuiltin(v reqView, name string) bool {
 	return false
 }
 
-// The model gets the launcher and the rate-limited status, but no result
-// tool: results arrive through the automatic notice.
-func TestModelGetsSpawnAndStatusOnly(t *testing.T) {
+// The model gets the launcher, the rate-limited status and cancel, but no
+// result tool: results arrive through the automatic notice.
+func TestModelGetsSpawnStatusAndCancel(t *testing.T) {
 	specs := Especificacoes(Novo(Config{Nome: "task"}), config.Config{})
-	if len(specs) != 2 || specs[0].Name != "task" || specs[1].Name != "task_status" {
+	if len(specs) != 3 || specs[0].Name != "task" || specs[1].Name != "task_status" || specs[2].Name != "task_cancel" {
 		t.Fatalf("model tools = %v", specs)
 	}
 }

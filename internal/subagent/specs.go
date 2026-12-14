@@ -40,7 +40,7 @@ func Especificacoes(g *Gerente, parentCfg config.Config) []tools.Spec {
 	}
 	g.ConfigPai(parentCfg)
 	p := g.Prefixo()
-	return []tools.Spec{spawnSpec(g, p), statusSpec(g, p)}
+	return []tools.Spec{spawnSpec(g, p), statusSpec(g, p), cancelSpec(g, p)}
 }
 
 // ── spawn: the manager's launcher tool; its name IS the prefix ────────────
@@ -280,6 +280,45 @@ func ageText(now time.Time, t *Tarefa) string {
 		d = 0
 	}
 	return d.String()
+}
+
+// ── <prefix>_cancel ────────────────────────────────────────────────────────
+
+// cancelSpec lets the parent stop a sub-agent that is queued or running when the
+// user asks for it. Cancelar was only reachable from the CLI (/tasks cancel);
+// without this tool the model had no way to honour "kill the sub-agent".
+func cancelSpec(g *Gerente, prefix string) tools.Spec {
+	return tools.Spec{
+		Name: prefix + "_cancel",
+		Description: "Stops a sub-agent that is queued or running. Use it ONLY when the user asks to stop or kill a sub-agent, " +
+			"or when its work is no longer needed. The id comes from " + prefix + " or " + prefix + "_status. " +
+			"A running task stops within moments; its final state arrives as a message like any other result.",
+		Schema: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"id": map[string]any{"type": "string", "description": "task id, as returned by " + prefix + " or " + prefix + "_status"},
+			},
+			"required": []string{"id"},
+		},
+		Exec: func(_ context.Context, _ string, raw json.RawMessage) (string, error) {
+			var c struct {
+				ID string `json:"id"`
+			}
+			_ = json.Unmarshal(raw, &c)
+			id := strings.TrimSpace(c.ID)
+			if id == "" {
+				return "", fmt.Errorf("id is required")
+			}
+			cp, ok := g.snapshot(id)
+			if !ok {
+				return "", fmt.Errorf("task %s not found", id)
+			}
+			if g.Cancelar(id) {
+				return fmt.Sprintf("task %s: cancel requested (was %s)", id, cp.Estado), nil
+			}
+			return fmt.Sprintf("task %s: nothing to cancel (state %s)", id, cp.Estado), nil
+		},
+	}
 }
 
 // ── <prefix>_result ────────────────────────────────────────────────────────
