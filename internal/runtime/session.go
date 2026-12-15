@@ -1171,7 +1171,7 @@ func (s *Session) runRound(ctx context.Context, r Renderer, list []tools.Spec, c
 		}
 		if live {
 			id := liveID(i)
-			cctx = tools.WithOutput(ctx, func(chunk string) { av.ToolSaida(id, chunk) })
+			cctx = tools.WithOutput(cctx, func(chunk string) { av.ToolSaida(id, chunk) })
 		}
 		cctx = tools.WithVision(cctx, vision)
 		output, execErr := runTool(cctx, list, cwd, call)
