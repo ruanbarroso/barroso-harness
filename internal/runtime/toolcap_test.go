@@ -215,7 +215,10 @@ func TestSpillPromptsNilWhenNothingToMove(t *testing.T) {
 // with the model receiving a short note and the full text saved in a file.
 func TestHugePromptDoesNotKillTheTurn(t *testing.T) {
 	tmp := t.TempDir()
+	// os.TempDir() reads TMPDIR on Unix but TMP/TEMP on Windows.
 	t.Setenv("TMPDIR", tmp)
+	t.Setenv("TMP", tmp)
+	t.Setenv("TEMP", tmp)
 	big := "[Pipeline] Start\n" + strings.Repeat("[2026-12-09T13:53:16.910Z] [WS-CLEANUP] Deleting project workspace...\n", 30000) + "Finished: FAILURE\n"
 	var sentNote string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
