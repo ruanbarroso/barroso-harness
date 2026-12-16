@@ -214,6 +214,11 @@ type Config struct {
 	// continue:false blocks the prompt, as does exit 2 (stderr is the
 	// reason). Any other failure or the timeout skips the hook.
 	PromptHooks []PromptHook `json:"prompt_hooks,omitempty"`
+
+	// AgentGlobalInstructions lets the instructions_write/edit/delete tools
+	// change the GLOBAL BARROSO.md (read by every session). Default false: the
+	// agent can still manage the project BARROSO.md and read both.
+	AgentGlobalInstructions bool `json:"agent_global_instructions,omitempty"`
 }
 
 // PromptHook is one command of PromptHooks.

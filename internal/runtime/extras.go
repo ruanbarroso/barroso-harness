@@ -233,7 +233,7 @@ func (s *Session) toolCatalog(cwd string) []tools.Spec {
 	base = append(base, EspecificacoesContextoVivoSessao(s)...)
 	base = append(base, web.Especificacoes(s.search())...)
 	base = append(base, skillSpecs(cwd)...)
-	base = append(base, instructions.Especificacoes()...)
+	base = append(base, instructions.Especificacoes(s.config.AgentGlobalInstructions)...)
 	if policy(s.config.PoliticaContexto) == PoliticaAgente {
 		base = append(base, compactSpec())
 	}

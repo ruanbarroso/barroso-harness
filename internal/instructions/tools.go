@@ -43,8 +43,23 @@ func pathFor(cwd, scope string) (string, error) {
 	return "", fmt.Errorf("invalid scope %q: use project or global", scope)
 }
 
-// Especificacoes returns the instructions_* tools.
-func Especificacoes() []tools.Spec {
+// errGlobalLocked is what the write tools answer for the global scope when the
+// user has not opted in. The global BARROSO.md is read by every session in
+// every directory, so an agent that was talked into rewriting it (text from a
+// web page, a file, a tool result) would keep steering all later sessions.
+var errGlobalLocked = fmt.Errorf("the global BARROSO.md is read-only for the agent: " +
+	"use scope \"project\", or ask the user to set \"agent_global_instructions\": true in config.json")
+
+// isGlobal reports whether a scope argument names the global file.
+func isGlobal(scope string) bool {
+	return strings.ToLower(strings.TrimSpace(scope)) == "global"
+}
+
+// Especificacoes returns the instructions_* tools. allowGlobalWrite opens
+// write, edit and delete on the global scope (config agent_global_instructions);
+// reading is always allowed. This gates the dedicated tools only: it is not a
+// sandbox, because the shell and file tools can still write the same path.
+func Especificacoes(allowGlobalWrite bool) []tools.Spec {
 	scopeProp := map[string]any{"type": "string", "enum": scopeEnum, "description": "project (default) or global"}
 	parse := func(raw json.RawMessage, v any) error {
 		if err := json.Unmarshal(raw, v); err != nil {
@@ -92,6 +107,9 @@ func Especificacoes() []tools.Spec {
 				if err := parse(raw, &c); err != nil {
 					return "", err
 				}
+				if isGlobal(c.Scope) && !allowGlobalWrite {
+					return "", errGlobalLocked
+				}
 				if strings.TrimSpace(c.Content) == "" {
 					return "", fmt.Errorf("empty content: use instructions_delete to remove the file")
 				}
@@ -130,6 +148,9 @@ func Especificacoes() []tools.Spec {
 				if err := parse(raw, &c); err != nil {
 					return "", err
 				}
+				if isGlobal(c.Scope) && !allowGlobalWrite {
+					return "", errGlobalLocked
+				}
 				p, err := pathFor(cwd, c.Scope)
 				if err != nil {
 					return "", err
@@ -167,6 +188,9 @@ func Especificacoes() []tools.Spec {
 				}
 				if err := parse(raw, &c); err != nil {
 					return "", err
+				}
+				if isGlobal(c.Scope) && !allowGlobalWrite {
+					return "", errGlobalLocked
 				}
 				p, err := pathFor(cwd, c.Scope)
 				if err != nil {
