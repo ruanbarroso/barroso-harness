@@ -112,6 +112,12 @@ type Tarefa struct {
 	Resultado   string
 	Erro        string
 	Modelo      string // model the task runs with (the parent's unless the launch asked for another)
+	Dono        string // id of the task that launched this one ("" = the root session)
+	Prof        int    // depth in the tree: 1 = child of the root, 2 = grandchild (the last level)
+	Aguardando  bool   // running, but only waiting for its own sub-agents to finish
+
+	cfg  config.Config // configuration this task runs with; its own sub-agents inherit it
+	wake chan struct{} // buffered(1): a sub-agent finished or a message arrived while waiting
 
 	gen   int       // run generation: a resumed task (Mensagem) starts a new one
 	sinal time.Time // last sign of life from the child (any event); see watch
@@ -294,22 +300,25 @@ type Gerente struct {
 
 	// lastStatus is when subagent_status last gave the full report; see
 	// statusSpec (anti-polling guard).
-	lastStatus time.Time
+	lastStatus map[string]time.Time // per owner
 
 	// spawnTurn is the ctx of the turn that already launched sub-agents: a
 	// turn launches only once (see spawnSpec).
-	spawnTurn context.Context
+	spawnTurn map[string]context.Context // per owner
 }
 
 // firstSpawnOfTurn reports whether this turn (identified by the tool's ctx)
 // has not launched sub-agents yet, and marks it as having launched.
-func (g *Gerente) firstSpawnOfTurn(ctx context.Context) bool {
+func (g *Gerente) firstSpawnOfTurn(dono string, ctx context.Context) bool {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	if ctx != nil && g.spawnTurn == ctx {
+	if ctx != nil && g.spawnTurn[dono] == ctx {
 		return false
 	}
-	g.spawnTurn = ctx
+	if g.spawnTurn == nil {
+		g.spawnTurn = map[string]context.Context{}
+	}
+	g.spawnTurn[dono] = ctx
 	return true
 }
 
@@ -349,14 +358,23 @@ func (g *Gerente) AoAtividade(fn func(taskID string, event Evento)) {
 
 // Terminadas returns copies of the tasks that finished and were not yet
 // delivered to the parent, in creation order, and marks them as delivered.
-func (g *Gerente) Terminadas() []Tarefa {
+func (g *Gerente) Terminadas() []Tarefa { return g.terminadasDe("") }
+
+// terminadasDe is Terminadas for the sub-agents launched by task dono ("" = the
+// root session). Each level only receives its own direct children.
+func (g *Gerente) terminadasDe(dono string) []Tarefa {
 	g.mu.Lock()
 	defer g.mu.Unlock()
+	return g.terminadasLocked(dono)
+}
+
+// terminadasLocked is terminadasDe with g.mu already held.
+func (g *Gerente) terminadasLocked(dono string) []Tarefa {
 	var out []Tarefa
 	var ids []string
 	for _, id := range g.order {
 		t := g.tasks[id]
-		if t == nil || g.delivered[id] || t.TerminadaEm.IsZero() {
+		if t == nil || t.Dono != dono || g.delivered[id] || t.TerminadaEm.IsZero() {
 			continue
 		}
 		g.delivered[id] = true
@@ -379,21 +397,43 @@ func (g *Gerente) markDelivered(id string) {
 }
 
 // Ativas counts the tasks that have not finished yet.
-func (g *Gerente) Ativas() int {
+//
+// Only the root session's own sub-agents count: a child that still waits for its
+// grandchildren is itself unfinished, so the grandchildren add nothing.
+func (g *Gerente) Ativas() int { return g.ativasDe("") }
+
+// ativasDe counts the unfinished sub-agents launched by task dono.
+func (g *Gerente) ativasDe(dono string) int {
 	g.mu.Lock()
 	defer g.mu.Unlock()
+	return g.ativasLocked(dono)
+}
+
+func (g *Gerente) ativasLocked(dono string) int {
 	n := 0
 	for _, t := range g.tasks {
-		if t.TerminadaEm.IsZero() {
+		if t.Dono == dono && t.TerminadaEm.IsZero() {
 			n++
 		}
 	}
 	return n
 }
 
-// notify calls onFinish outside the lock.
-func (g *Gerente) notify() {
+// notify tells whoever launched t that it finished: the host for a task of the
+// root session (onFinish), the owner task's worker for a nested one (wake).
+// It runs outside the lock.
+func (g *Gerente) notify(t *Tarefa) {
 	g.mu.Lock()
+	if t != nil && t.Dono != "" {
+		if o := g.tasks[t.Dono]; o != nil && o.wake != nil {
+			select {
+			case o.wake <- struct{}{}:
+			default:
+			}
+		}
+		g.mu.Unlock()
+		return
+	}
 	fn := g.onFinish
 	g.mu.Unlock()
 	if fn != nil {
@@ -463,6 +503,17 @@ func (g *Gerente) Fotos() []Tarefa {
 	return out
 }
 
+// Origem reports who launched a task and how deep it sits (0 = unknown task).
+// Cheap alternative to Fotos for hosts that tag every event with it.
+func (g *Gerente) Origem(id string) (dono string, prof int) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if t := g.tasks[id]; t != nil {
+		return t.Dono, t.Prof
+	}
+	return "", 0
+}
+
 // snapshot returns a consistent copy of a task (the whole read happens under
 // the same lock the workers use to write).
 func (g *Gerente) snapshot(id string) (Tarefa, bool) {
@@ -479,7 +530,7 @@ func copyTask(t *Tarefa) Tarefa {
 	cp := *t
 	cp.transcript = append([]string(nil), t.transcript...)
 	cp.conversa = append([]Evento(nil), t.conversa...)
-	cp.cancel, cp.ctx, cp.sess = nil, nil, nil
+	cp.cancel, cp.ctx, cp.sess, cp.wake = nil, nil, nil, nil
 	return cp
 }
 
@@ -498,6 +549,7 @@ func (t *Tarefa) finish(state, errText string) {
 		t.Erro = errText
 	}
 	t.TerminadaEm = time.Now()
+	t.Aguardando = false
 	t.cancel = nil
 	t.ctx = nil
 }
@@ -577,6 +629,32 @@ func (g *Gerente) ResolverModelo(ctx context.Context, id string) (config.Config,
 	return runtime.ResolveModel(ctx, g.ConfigFilha(), id, fetch)
 }
 
+// configDe is the configuration the sub-agents launched by task dono inherit:
+// the root's for "", otherwise the one the owner task itself runs with (so a
+// grandchild gets the child's model, not the root's).
+func (g *Gerente) configDe(dono string) config.Config {
+	if dono == "" {
+		return g.ConfigFilha()
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if t := g.tasks[dono]; t != nil {
+		return t.cfg
+	}
+	return g.childCfg
+}
+
+// resolverModeloDe is ResolverModelo against the owner's configuration.
+func (g *Gerente) resolverModeloDe(ctx context.Context, dono, id string) (config.Config, error) {
+	g.mu.Lock()
+	fetch := g.catalog
+	g.mu.Unlock()
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return runtime.ResolveModel(ctx, g.configDe(dono), id, fetch)
+}
+
 // SpawnCom is Spawn with an explicit configuration for this one task (see
 // ResolverModelo): the sub-agent runs on another model of the same provider.
 func (g *Gerente) SpawnCom(ctx context.Context, request string, cfg config.Config) (string, error) {
@@ -584,20 +662,51 @@ func (g *Gerente) SpawnCom(ctx context.Context, request string, cfg config.Confi
 }
 
 func (g *Gerente) spawn(ctx context.Context, request string, override *config.Config) (string, error) {
+	return g.spawnDe("", ctx, request, override)
+}
+
+// spawnDe launches a sub-agent on behalf of task dono ("" = the root session).
+// The tree has at most runtime.ProfundidadeMaxima levels: the manager refuses a
+// launch below that, whatever the model was told. A nested task lives in its
+// owner's context (cancelling the owner cancels it) and inherits the owner's
+// configuration.
+func (g *Gerente) spawnDe(dono string, ctx context.Context, request string, override *config.Config) (string, error) {
 	if strings.TrimSpace(request) == "" {
 		return "", fmt.Errorf("empty prompt")
 	}
 	g.mu.Lock()
+	prof := 1
+	cfg := g.childCfg
+	if dono != "" {
+		o := g.tasks[dono]
+		if o == nil {
+			g.mu.Unlock()
+			return "", fmt.Errorf("task %s does not exist", dono)
+		}
+		if o.Prof >= runtime.ProfundidadeMaxima {
+			g.mu.Unlock()
+			return "", fmt.Errorf("maximum sub-agent depth reached: a sub-agent at depth %d cannot launch sub-agents", o.Prof)
+		}
+		prof = o.Prof + 1
+		cfg = o.cfg
+		if ctx == nil {
+			ctx = o.ctx
+		}
+		if ctx == nil {
+			g.mu.Unlock()
+			return "", fmt.Errorf("task %s is not running: it cannot launch sub-agents", dono)
+		}
+	}
 	if ctx == nil {
 		ctx = g.parent
 	}
-	cfg := g.childCfg
 	if override != nil {
 		cfg = *override
 	}
 	cwd := g.cwd
 	g.seq++
-	t := &Tarefa{ID: fmt.Sprintf("t%d", g.seq), Prompt: request, Estado: Queued, Criada: time.Now(), Modelo: cfg.Model}
+	t := &Tarefa{ID: fmt.Sprintf("t%d", g.seq), Prompt: request, Estado: Queued, Criada: time.Now(), Modelo: cfg.Model,
+		Dono: dono, Prof: prof, cfg: cfg, wake: make(chan struct{}, 1)}
 	g.tasks[t.ID] = t
 	g.order = append(g.order, t.ID)
 	id := t.ID
@@ -614,14 +723,14 @@ func (g *Gerente) spawn(ctx context.Context, request string, override *config.Co
 		g.mu.Lock()
 		g.fin(t, Cancelled, "parent context was already done")
 		g.mu.Unlock()
-		g.notify()
+		g.notify(t)
 		return id, nil
 	}
 	if !cfg.Pronta() {
 		g.mu.Lock()
 		g.fin(t, Failed, "incomplete config: "+strings.Join(cfg.Faltas(), ", "))
 		g.mu.Unlock()
-		g.notify()
+		g.notify(t)
 		return id, nil
 	}
 
@@ -644,6 +753,12 @@ func (g *Gerente) spawn(ctx context.Context, request string, override *config.Co
 	// NULL in 1770/1770 Kiro requests measured on 13/11/2026). The id is
 	// unique to the task, so two sub-agents never share a cache or an affinity.
 	t.sess.DefinirConversa(runtime.NovoSessaoID() + "-" + t.ID)
+	// Explicit identity: the child knows it is not the root, and the last level
+	// loses the delegation tool. Only levels above the maximum get the tools.
+	t.sess.DefinirProfundidadeAgente(t.Prof)
+	if t.Prof < runtime.ProfundidadeMaxima {
+		t.sess.Injetar(especificacoesDe(g, t.ID)...)
+	}
 	t.markStarted()
 	t.gen++
 	gen := t.gen
@@ -710,7 +825,7 @@ func (g *Gerente) workerExit(t *Tarefa, recovered any, gen int) {
 		g.running--
 	}
 	g.mu.Unlock()
-	g.notify()
+	g.notify(t)
 }
 
 // turns sends the prompt and then every message the user queued while the turn
@@ -722,8 +837,15 @@ func (g *Gerente) workerExit(t *Tarefa, recovered any, gen int) {
 // internally). No delegation spec reaches here: see the package doc.
 func (g *Gerente) turns(ctx context.Context, t *Tarefa, sess *runtime.Session, childCtx context.Context, cancel context.CancelFunc, cwd, prompt string) {
 	defer cancel()
+	send := true
 	for {
-		err := sess.Send(childCtx, &collector{g: g, t: t}, cwd, prompt)
+		var err error
+		if send {
+			err = sess.Send(childCtx, &collector{g: g, t: t}, cwd, prompt)
+		} else if childCtx.Err() != nil {
+			err = context.Canceled // woke up from the wait because the task was cancelled
+		}
+		send = true
 
 		g.mu.Lock()
 		switch {
@@ -736,6 +858,33 @@ func (g *Gerente) turns(ctx context.Context, t *Tarefa, sess *runtime.Session, c
 				prompt = strings.Join(texts, "\n\n")
 				g.mu.Unlock()
 				continue
+			}
+			// This task's own sub-agents: their results go to it, as a new
+			// turn, exactly like the root gets its children's. It does not
+			// complete while any of them is still running: finishing would
+			// cancel them (their context derives from this one) and the parent
+			// would receive an answer that ignores their work.
+			if t.Prof < runtime.ProfundidadeMaxima {
+				if fs := g.terminadasLocked(t.ID); len(fs) > 0 {
+					prompt = AvisoTerminadas(fs, g.ativasLocked(t.ID))
+					g.mu.Unlock()
+					continue
+				}
+				if g.ativasLocked(t.ID) > 0 {
+					t.Aguardando = true
+					wake := t.wake
+					g.mu.Unlock()
+					select {
+					case <-wake:
+					case <-childCtx.Done():
+					}
+					g.mu.Lock()
+					t.Aguardando = false
+					t.sinal = time.Now()
+					g.mu.Unlock()
+					send = false
+					continue
+				}
 			}
 			g.fin(t, Completed, "")
 		case t.stall != "":
@@ -778,6 +927,12 @@ func (g *Gerente) Mensagem(id, text string) error {
 	fn := g.onActivity
 	if t.Estado == Running {
 		t.sess.AddSteer(runtime.Steer{Text: text})
+		if t.wake != nil {
+			select { // a task waiting for its sub-agents wakes up to read it
+			case t.wake <- struct{}{}:
+			default:
+			}
+		}
 		t.appendConversa(event)
 		g.mu.Unlock()
 		if fn != nil {
@@ -829,7 +984,7 @@ func (g *Gerente) Cancelar(id string) bool {
 	switch t.Estado {
 	case Queued:
 		g.fin(t, Cancelled, "cancelled before starting")
-		go g.notify()
+		go g.notify(t)
 		return true
 	case Running:
 		if t.cancel != nil {
@@ -872,6 +1027,12 @@ func (g *Gerente) watch(t *Tarefa, childCtx context.Context) {
 		if t.Estado != Running || t.cancel == nil {
 			g.mu.Unlock()
 			return
+		}
+		if t.Aguardando {
+			// Waiting for its own sub-agents is not silence: each of them has
+			// its own stall watch.
+			g.mu.Unlock()
+			continue
 		}
 		if silent := time.Since(t.sinal); silent > limit {
 			t.stall = fmt.Sprintf("stalled: no activity for %s; the sub-agent was stopped and produced no final result", silent.Round(time.Second))

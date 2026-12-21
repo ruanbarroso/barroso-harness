@@ -44,6 +44,9 @@ func (g *Gerente) persistTask(t *Tarefa, withPrompt bool) {
 		return
 	}
 	p := map[string]any{"id": t.ID, "state": t.Estado}
+	if t.Dono != "" {
+		p["owner"] = t.Dono
+	}
 	if t.Erro != "" {
 		p["error"] = t.Erro
 	}
@@ -80,7 +83,7 @@ func (g *Gerente) Pendentes() int {
 	defer g.mu.Unlock()
 	n := 0
 	for _, id := range g.order {
-		if t := g.tasks[id]; t != nil && !t.TerminadaEm.IsZero() && !g.delivered[id] {
+		if t := g.tasks[id]; t != nil && t.Dono == "" && !t.TerminadaEm.IsZero() && !g.delivered[id] {
 			n++
 		}
 	}
@@ -93,7 +96,7 @@ func (g *Gerente) Pendentes() int {
 func (g *Gerente) Restaurar(regs []Registro) int {
 	type rec struct {
 		id, prompt, model, state, errText, result string
-		delivered                                 bool
+		delivered, nested                         bool
 	}
 	recs := map[string]*rec{}
 	var order []string
@@ -106,6 +109,7 @@ func (g *Gerente) Restaurar(regs []Registro) int {
 			Result string `json:"result"`
 			Prompt string `json:"prompt"`
 			Model  string `json:"model"`
+			Owner  string `json:"owner"`
 			IDs    string `json:"ids"`
 		}
 		if json.Unmarshal([]byte(r.Payload), &p) != nil {
@@ -127,6 +131,14 @@ func (g *Gerente) Restaurar(regs []Registro) int {
 				}
 			}
 			c.state, c.errText, c.result = p.State, p.Error, p.Result
+			if p.Owner != "" {
+				c.nested = true
+			}
+			if p.State == Running {
+				// A resumed task (Mensagem) reopens delivery: the earlier
+				// "delivered" record belongs to its previous answer.
+				c.delivered = false
+			}
 			if p.Prompt != "" {
 				c.prompt = p.Prompt
 			}
@@ -151,7 +163,9 @@ func (g *Gerente) Restaurar(regs []Registro) int {
 	n := 0
 	for _, id := range order {
 		c := recs[id]
-		if c.delivered || g.tasks[id] != nil {
+		// A nested task belongs to a child that no longer exists: nobody to
+		// deliver it to, and the root must not hear about it.
+		if c.delivered || c.nested || g.tasks[id] != nil {
 			continue
 		}
 		t := &Tarefa{ID: id, Prompt: c.prompt, Modelo: c.model, Criada: now, Resultado: c.result}

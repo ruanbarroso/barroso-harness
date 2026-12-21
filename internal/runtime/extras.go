@@ -240,7 +240,11 @@ func (s *Session) toolCatalog(cwd string) []tools.Spec {
 	s.muExtras.Lock()
 	injected := append([]tools.Spec(nil), s.injected...)
 	s.muExtras.Unlock()
-	return noShadow(dedupe(base), injected)
+	out := noShadow(dedupe(base), injected)
+	if !podeDelegar(s.depth) {
+		out = semSubagente(out)
+	}
+	return out
 }
 
 // Catalogo exposes the turn recipe so wiring and tests can check what the

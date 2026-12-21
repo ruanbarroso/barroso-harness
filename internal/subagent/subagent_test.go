@@ -164,7 +164,7 @@ func runTool(t *testing.T, s tools.Spec, args string) (string, error) {
 // Test A: the sub-agent runs the full loop (tool + text), the result comes
 // back through task_result and — central invariant — the provider NEVER sees a
 // delegation tool (the spawn launcher, task_status/task_result) in the catalog sent.
-func TestSpawnRunsAndResultReturnsWithoutDelegationTools(t *testing.T) {
+func TestSpawnRunsAndResultReturnsWithDelegationTools(t *testing.T) {
 	f, cfg := newServer(t, "task done", 0, true)
 	g := Novo(Config{Nome: "task"})
 	g.Vincular(context.Background())
@@ -268,16 +268,20 @@ func TestSpawnRunsAndResultReturnsWithoutDelegationTools(t *testing.T) {
 		t.Fatalf("task_result should return the final text, got %q", res)
 	}
 
-	// INVARIANT: no request to the provider carried a delegation tool.
+	// A first-level sub-agent may delegate (the last level may not; see the
+	// nested tests). It only gets the launcher, status and cancel family.
 	for i, v := range f.Views() {
 		if len(v.Tools) == 0 {
 			t.Fatalf("request %d offered no tools — the child should have the built-ins", i)
 		}
+		var launcher bool
 		for _, tl := range v.Tools {
-			name := tl.Function.Name
-			if name == "task" || strings.HasPrefix(name, "task_") {
-				t.Fatalf("request %d offered %q: a sub-agent must NOT have delegation tools", i, name)
+			if tl.Function.Name == "task" {
+				launcher = true
 			}
+		}
+		if !launcher {
+			t.Fatalf("request %d: a first-level sub-agent should be able to delegate", i)
 		}
 		if !hasBuiltin(v, "list") {
 			t.Fatalf("request %d should offer the runtime built-ins (list among them)", i)

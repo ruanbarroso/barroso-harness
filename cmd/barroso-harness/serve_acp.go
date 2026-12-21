@@ -196,7 +196,8 @@ func wireSubagentNotices(ag *acp.Agente, id string, set *wiring.Conjunto) func()
 	}
 	if g != nil {
 		g.AoAtividade(func(taskID string, event subagent.Evento) {
-			ag.AvisarAtividadeSubagente(id, taskID, event)
+			parent, depth := g.Origem(taskID)
+			ag.AvisarAtividadeSubagenteDe(id, taskID, parent, depth, event)
 		})
 		g.AoTerminar(wake)
 	}

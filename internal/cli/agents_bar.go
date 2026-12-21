@@ -29,7 +29,7 @@ func (t *screen) liveAgents() []subagent.Tarefa {
 		return nil
 	}
 	var live []subagent.Tarefa
-	for _, tk := range t.src.tasks() {
+	for _, tk := range treeOrder(t.src.tasks()) {
 		if tk.TerminadaEm.IsZero() {
 			live = append(live, tk)
 		}
@@ -53,7 +53,7 @@ func (t *screen) agentRows(limit int) []agentRow {
 	}
 	rows := []agentRow{{kind: rowMain, label: "main"}}
 	for _, tk := range live {
-		rows = append(rows, agentRow{kind: rowAgent, id: tk.ID, label: tk.ID + "  " + oneLine(tk.Prompt, 70), age: taskDuration(&tk)})
+		rows = append(rows, agentRow{kind: rowAgent, id: tk.ID, label: taskTitle(&tk, 70), age: taskDuration(&tk)})
 	}
 	for _, j := range shells {
 		rows = append(rows, agentRow{kind: rowShell, id: j.ID, label: j.ID + "  " + oneLine(j.Command, 70),

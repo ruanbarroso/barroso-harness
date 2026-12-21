@@ -50,10 +50,12 @@ func listTasks(out io.Writer, ts []subagent.Tarefa) {
 		return
 	}
 	counts := map[string]int{}
+	ts = treeOrder(ts)
 	for i := range ts {
 		t := &ts[i]
 		counts[t.Estado]++
-		fmt.Fprintf(out, "%s %s %s %s\n",
+		fmt.Fprintf(out, "%s%s %s %s %s\n",
+			dimf(taskIndent(t)),
 			cyanf(fmt.Sprintf("%-4s", t.ID)),
 			stateColor(t.Estado),
 			dimf(fmt.Sprintf("%6s", taskDuration(t))),
@@ -77,6 +79,12 @@ func showTask(out io.Writer, ts []subagent.Tarefa, id string) {
 			continue
 		}
 		fmt.Fprintf(out, "%s %s %s\n", cyanf(t.ID), stateColor(t.Estado), dimf(taskDuration(t)))
+		if t.Dono != "" {
+			fmt.Fprintln(out, dimf("spawned by: ")+t.Dono+dimf(" (sub-agent of a sub-agent)"))
+		}
+		if kids := childIDs(ts, t.ID); len(kids) > 0 {
+			fmt.Fprintln(out, dimf("sub-agents: ")+strings.Join(kids, ", "))
+		}
 		fmt.Fprintln(out, dimf("prompt: ")+t.Prompt)
 		if events := t.Conversa(); len(events) > 0 {
 			printTaskConversation(out, events)
@@ -199,4 +207,80 @@ func listMCPs(out io.Writer, cs []*mcp.Cliente) {
 		}
 		fmt.Fprintf(out, "%s %s %s\n", cyanf(c.Fonte()), state, dimf(c.Transporto()))
 	}
+}
+
+// treeOrder puts every sub-agent right after the task that spawned it, so a
+// grandchild is listed under its parent. Within one owner the creation order is
+// kept. A task whose owner is not in the list (e.g. not restored) counts as a
+// root, so nothing disappears.
+func treeOrder(ts []subagent.Tarefa) []subagent.Tarefa {
+	nested := false
+	for i := range ts {
+		if ts[i].Dono != "" {
+			nested = true
+			break
+		}
+	}
+	if !nested {
+		return ts
+	}
+	known := make(map[string]bool, len(ts))
+	for i := range ts {
+		known[ts[i].ID] = true
+	}
+	kids := map[string][]int{}
+	var roots []int
+	for i := range ts {
+		if ts[i].Dono != "" && known[ts[i].Dono] {
+			kids[ts[i].Dono] = append(kids[ts[i].Dono], i)
+		} else {
+			roots = append(roots, i)
+		}
+	}
+	out := make([]subagent.Tarefa, 0, len(ts))
+	seen := make(map[string]bool, len(ts))
+	var walk func(i int)
+	walk = func(i int) {
+		if seen[ts[i].ID] {
+			return
+		}
+		seen[ts[i].ID] = true
+		out = append(out, ts[i])
+		for _, k := range kids[ts[i].ID] {
+			walk(k)
+		}
+	}
+	for _, r := range roots {
+		walk(r)
+	}
+	for i := range ts { // owner cycles cannot happen, but never drop a task
+		walk(i)
+	}
+	return out
+}
+
+// taskIndent is the tree prefix of a task: none for a child of the main
+// conversation, "└ " per level below it.
+func taskIndent(t *subagent.Tarefa) string {
+	if t.Prof < 2 && t.Dono == "" {
+		return ""
+	}
+	n := max(1, t.Prof-1)
+	return strings.Repeat("  ", n-1) + "└ "
+}
+
+// taskTitle is "<indent><id>  <prompt>" as used by the bar and the dialogs.
+func taskTitle(t *subagent.Tarefa, promptWidth int) string {
+	return taskIndent(t) + t.ID + "  " + oneLine(t.Prompt, promptWidth)
+}
+
+// childIDs lists the tasks spawned by the given task, in creation order.
+func childIDs(ts []subagent.Tarefa, owner string) []string {
+	var ids []string
+	for i := range ts {
+		if ts[i].Dono == owner {
+			ids = append(ids, ts[i].ID)
+		}
+	}
+	return ids
 }

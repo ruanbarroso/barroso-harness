@@ -1,7 +1,7 @@
-// Specs (tools) that the subagent package exposes to the PARENT agent — and
-// only to it. See the package doc: runtime.Session.Send builds each turn's tool
-// list with tools.SpecsBuiltins(), so a child session NEVER receives these
-// specs; there is no wiring to do and no filter to apply.
+// Specs (tools) that the subagent package exposes to an agent that may delegate: the
+// root session and the sub-agents of the first level (see spawnDe). The last level
+// never receives them: neither the specs are injected nor does the runtime offer
+// the tool at that depth.
 package subagent
 
 import (
@@ -39,20 +39,29 @@ func Especificacoes(g *Gerente, parentCfg config.Config) []tools.Spec {
 		return nil
 	}
 	g.ConfigPai(parentCfg)
+	return especificacoesDe(g, "")
+}
+
+// especificacoesDe is the tool set of the agent that owns the tasks dono ("" =
+// the root session, otherwise a sub-agent that may launch its own). Every tool
+// sees only the sub-agents that agent launched.
+func especificacoesDe(g *Gerente, dono string) []tools.Spec {
 	p := g.Prefixo()
-	return []tools.Spec{spawnSpec(g, p), statusSpec(g, p), cancelSpec(g, p)}
+	return []tools.Spec{spawnSpecDe(g, p, dono), statusSpecDe(g, p, dono), cancelSpecDe(g, p, dono)}
 }
 
 // ── spawn: the manager's launcher tool; its name IS the prefix ────────────
 // (opencode convention: the tool exposed to the parent is a single lowercase
 // name, "subagent" by default; status/result get the prefix as a family).
 
-func spawnSpec(g *Gerente, prefix string) tools.Spec {
+func spawnSpec(g *Gerente, prefix string) tools.Spec { return spawnSpecDe(g, prefix, "") }
+
+func spawnSpecDe(g *Gerente, prefix, dono string) tools.Spec {
 	return tools.Spec{
 		Name: prefix,
 		Description: "Call it ONCE per turn, with all requests in prompts[]. Launches one or SEVERAL sub-agents at once, in the BACKGROUND, and returns their ids immediately. " +
-			"Each sub-agent runs autonomously with the built-in tools (terminal, files), but CANNOT " +
-			"create other sub-agents. There is no limit on count or concurrency: they all start together. " +
+			"Each sub-agent runs autonomously with the built-in tools (terminal, files). " +
+			"Sub-agents form at most three levels (you, your sub-agents, theirs): a sub-agent launched by a sub-agent cannot launch more. There is no limit on count or concurrency: they all start together. " +
 			"You cannot wait for them: when each sub-agent finishes, fails or dies, its result arrives " +
 			"on its own as a new message, in a new turn. A second call in the same turn is REJECTED with an error. " +
 			"Never launch tasks to pass the time or to wait. After launching, only do work that does not " +
@@ -116,7 +125,7 @@ func spawnSpec(g *Gerente, prefix string) tools.Spec {
 			// the whole call (and does not use up the turn's single launch).
 			cfgs := make([]config.Config, len(requests))
 			for i, m := range wanted {
-				cfg, err := g.ResolverModelo(ctx, m)
+				cfg, err := g.resolverModeloDe(ctx, dono, m)
 				if err != nil {
 					return "", err
 				}
@@ -125,16 +134,17 @@ func spawnSpec(g *Gerente, prefix string) tools.Spec {
 			// One launch per turn. With no tool to wait, the model once
 			// launched "dummy" sub-agents just to pass the time; a second call
 			// in the same turn is rejected and told to end the turn.
-			if !g.firstSpawnOfTurn(ctx) {
+			if !g.firstSpawnOfTurn(dono, ctx) {
 				return "", fmt.Errorf("%s", "sub-agents were already launched this turn; put them all in a single "+
 					prefix+" call with prompts[]. Do not launch tasks to wait: END THE TURN now "+
 					"telling the user — the results arrive on their own in a new turn")
 			}
 			var ids []string
 			for i, p := range requests {
-				// nil ctx: the task lives in the manager's long-lived context,
-				// not the turn's — the turn may end and the sub-agent keeps going.
-				id, err := g.SpawnCom(nil, p, cfgs[i])
+				// nil ctx: the task lives in the manager's long-lived context
+				// (for a nested one, its owner's), not the turn's: the turn may
+				// end and the sub-agent keeps going.
+				id, err := g.spawnDe(dono, nil, p, &cfgs[i])
 				if err != nil {
 					return "", err
 				}
@@ -156,7 +166,9 @@ func spawnSpec(g *Gerente, prefix string) tools.Spec {
 // that polls gets nothing new to chew on and no reason to loop. Never blocks.
 const StatusIntervaloMinimo = 60 * time.Second
 
-func statusSpec(g *Gerente, prefix string) tools.Spec {
+func statusSpec(g *Gerente, prefix string) tools.Spec { return statusSpecDe(g, prefix, "") }
+
+func statusSpecDe(g *Gerente, prefix, dono string) tools.Spec {
 	return tools.Spec{
 		Name: prefix + "_status",
 		Description: "Non-blocking snapshot of the sub-agents: id, state (running/completed/failed/cancelled), age " +
@@ -165,14 +177,22 @@ func statusSpec(g *Gerente, prefix string) tools.Spec {
 			"60 s returns only a short state list.",
 		Schema: map[string]any{"type": "object", "properties": map[string]any{}},
 		Exec: func(context.Context, string, json.RawMessage) (string, error) {
-			return g.statusReport(), nil
+			return g.statusReportDe(dono), nil
 		},
 	}
 }
 
 // statusReport builds the status text and applies the anti-polling guard.
-func (g *Gerente) statusReport() string {
-	fotos := g.Fotos()
+func (g *Gerente) statusReport() string { return g.statusReportDe("") }
+
+// statusReportDe reports only the sub-agents launched by task dono.
+func (g *Gerente) statusReportDe(dono string) string {
+	var fotos []Tarefa
+	for _, f := range g.Fotos() {
+		if f.Dono == dono {
+			fotos = append(fotos, f)
+		}
+	}
 	if len(fotos) == 0 {
 		return "no sub-agents yet"
 	}
@@ -188,13 +208,16 @@ func (g *Gerente) statusReport() string {
 		}
 	}
 	g.mu.Lock()
-	ref := g.lastStatus
+	ref := g.lastStatus[dono]
 	if newest.After(ref) {
 		ref = newest
 	}
 	short := active > 0 && now.Sub(ref) < StatusIntervaloMinimo
 	if !short {
-		g.lastStatus = now
+		if g.lastStatus == nil {
+			g.lastStatus = map[string]time.Time{}
+		}
+		g.lastStatus[dono] = now
 	}
 	g.mu.Unlock()
 
@@ -287,7 +310,9 @@ func ageText(now time.Time, t *Tarefa) string {
 // cancelSpec lets the parent stop a sub-agent that is queued or running when the
 // user asks for it. Cancelar was only reachable from the CLI (/tasks cancel);
 // without this tool the model had no way to honour "kill the sub-agent".
-func cancelSpec(g *Gerente, prefix string) tools.Spec {
+func cancelSpec(g *Gerente, prefix string) tools.Spec { return cancelSpecDe(g, prefix, "") }
+
+func cancelSpecDe(g *Gerente, prefix, dono string) tools.Spec {
 	return tools.Spec{
 		Name: prefix + "_cancel",
 		Description: "Stops a sub-agent that is queued or running. Use it ONLY when the user asks to stop or kill a sub-agent, " +
@@ -310,7 +335,7 @@ func cancelSpec(g *Gerente, prefix string) tools.Spec {
 				return "", fmt.Errorf("id is required")
 			}
 			cp, ok := g.snapshot(id)
-			if !ok {
+			if !ok || cp.Dono != dono {
 				return "", fmt.Errorf("task %s not found", id)
 			}
 			if g.Cancelar(id) {

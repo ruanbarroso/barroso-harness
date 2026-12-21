@@ -442,3 +442,39 @@ func TestSubagentNoticeDeliveredInsideRunningTurnStartsNoExtraTurn(t *testing.T)
 		t.Fatalf("no self-started turn expected:\n%s", out)
 	}
 }
+
+func TestSubagentActivityCarriesParentAndDepth(t *testing.T) {
+	h := setup(t, &recTurn{})
+	h.a.HabilitarAvisosSubagentes()
+	h.send(t, MetSessionNovo, 1, map[string]any{"cwd": t.TempDir()})
+	waitLines(t, h.out, 1)
+
+	h.a.AvisarAtividadeSubagenteDe("s-deadbeef", "t9", "t7", 2, subagent.Evento{Tipo: subagent.EventoNota, Texto: "from the grandchild"})
+	h.a.AvisarAtividadeSubagenteDe("s-deadbeef", "t7", "", 1, subagent.Evento{Tipo: subagent.EventoNota, Texto: "from the child"})
+
+	lines := readLines(t, h.out)
+	if len(lines) != 3 {
+		t.Fatalf("expected 3 lines, got %d: %s", len(lines), h.out.String())
+	}
+	type info struct {
+		TaskID       string `json:"taskId"`
+		ParentTaskID string `json:"parentTaskId"`
+		Depth        int    `json:"depth"`
+	}
+	read := func(i int) info {
+		var meta map[string]info
+		if err := json.Unmarshal(lines[i].Params.Update.Meta, &meta); err != nil {
+			t.Fatal(err)
+		}
+		return meta[SubagentActivityMeta]
+	}
+	if g := read(1); g.TaskID != "t9" || g.ParentTaskID != "t7" || g.Depth != 2 {
+		t.Fatalf("grandchild meta = %+v", g)
+	}
+	if c := read(2); c.TaskID != "t7" || c.ParentTaskID != "" || c.Depth != 1 {
+		t.Fatalf("child meta = %+v", c)
+	}
+	if strings.Contains(string(lines[2].Params.Update.Meta), "parentTaskId") {
+		t.Fatalf("a child of the main conversation must not carry parentTaskId: %s", lines[2].Params.Update.Meta)
+	}
+}

@@ -44,6 +44,11 @@ type Session struct {
 	// the session persistent. A persistent session uses its sessionID.
 	conversa string
 
+	// depth is the agent's explicit depth in the delegation tree: 0 root,
+	// 1 child, 2 grandchild. Set once by DefinirProfundidadeAgente before the
+	// session starts; see depth.go.
+	depth int
+
 	// injected holds the specs of EXTERNAL subsystems (subagents, MCP), added
 	// by the wiring through Injetar. They do not live in the static catalog
 	// because those tools are owned by a process: see extras.go.
@@ -523,7 +528,7 @@ func (s *Session) SendWithImages(ctx context.Context, r Renderer, cwd, prompt st
 		if s.day.IsZero() {
 			s.day = time.Now()
 		}
-		system := systemPrompt(cwd, baroMD, hasTool(list, "subagent"), s.day, deferred)
+		system := systemPromptDepth(cwd, baroMD, hasTool(list, "subagent"), s.day, deferred, s.depth)
 		requestHistory := working
 
 		// Measured without the image bytes: see dealer.CorpoEstimativa.
@@ -1261,6 +1266,12 @@ func hasTool(list []tools.Spec, name string) bool {
 // systemPrompt builds the turn's system message: identity, real environment
 // facts, tool policy and working style, then BARROSO.md.
 func systemPrompt(cwd, baroMD string, canSpawn bool, now time.Time, deferred string) string {
+	return systemPromptDepth(cwd, baroMD, canSpawn, now, deferred, 0)
+}
+
+// systemPromptDepth is systemPrompt plus the agent's depth identity. Depth 0
+// (the root) yields exactly the root prompt.
+func systemPromptDepth(cwd, baroMD string, canSpawn bool, now time.Time, deferred string, depth int) string {
 	// Order matters for the provider's prompt cache, which matches the request
 	// prefix byte for byte: the text that never changes goes first, BARROSO.md
 	// next, and the environment (cwd, date) last. The date is the session's
@@ -1270,6 +1281,7 @@ func systemPrompt(cwd, baroMD string, canSpawn bool, now time.Time, deferred str
 	sb.WriteString("You are the Barroso Harness agent, a coding agent running locally on the user's machine. " +
 		"Your tools execute immediately, without asking for approval (YOLO mode): act decisively, but think before destructive actions. " +
 		"You help with software engineering tasks: reading and changing code, running builds and tests, using git, investigating problems.\n")
+	sb.WriteString(identidadeProfundidade(depth))
 
 	sb.WriteString("\n## Tool policy\n" +
 		"- Find things with grep (file contents) and glob (file names). Do not search through shell (findstr, git grep, dir /s, find).\n" +
@@ -1282,7 +1294,7 @@ func systemPrompt(cwd, baroMD string, canSpawn bool, now time.Time, deferred str
 		"ISSUE THEM ALL IN THE SAME RESPONSE: they run in parallel. Only chain calls across responses when one needs the result of another.\n" +
 		"- If a call fails, read the error and adapt. Never repeat a failing command unchanged.\n" +
 		"- Avoid exploratory loops: decide what you need, gather it in as few rounds as possible, then act.\n")
-	if canSpawn {
+	if canSpawn && podeDelegar(depth) {
 		sb.WriteString("- subagent is available: use it for independent work that can proceed in parallel, at most once per turn, and end your turn right after spawning.\n")
 	}
 

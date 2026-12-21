@@ -692,6 +692,9 @@ type acpRenderer struct {
 	w       io.Writer
 	session string
 	childID string
+	// parentID/depth place a nested child in the tree (see AvisarAtividadeSubagenteDe).
+	parentID string
+	depth    int
 
 	mu   sync.Mutex
 	last string // toolCallId of the last tool_call, for Eco to attach to
@@ -945,7 +948,14 @@ func (r *acpRenderer) emitTagged(activityKind, sessionUpdate string, update map[
 			meta = make(map[string]any)
 			update["_meta"] = meta
 		}
-		meta[SubagentActivityMeta] = map[string]any{"taskId": r.childID, "kind": activityKind}
+		info := map[string]any{"taskId": r.childID, "kind": activityKind}
+		if r.parentID != "" {
+			info["parentTaskId"] = r.parentID
+		}
+		if r.depth > 0 {
+			info["depth"] = r.depth
+		}
+		meta[SubagentActivityMeta] = info
 	}
 	n := NovaNotificacao("session/update", map[string]any{
 		"sessionId": r.session,

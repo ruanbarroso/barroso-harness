@@ -6,6 +6,14 @@ import "github.com/ruanbarroso/barroso-harness/internal/subagent"
 // Every update is tagged with its task ID, so clients can route it to the child
 // transcript instead of displaying it in the parent conversation.
 func (a *Agente) AvisarAtividadeSubagente(sessionID, taskID string, event subagent.Evento) {
+	a.AvisarAtividadeSubagenteDe(sessionID, taskID, "", 0, event)
+}
+
+// AvisarAtividadeSubagenteDe is AvisarAtividadeSubagente for a task that sits
+// in a tree: parentTaskID is the sub-agent that launched it ("" when the main
+// conversation did) and depth is 1 for a child, 2 for a grandchild. Both go in
+// the update metadata so clients can nest the transcript under its parent.
+func (a *Agente) AvisarAtividadeSubagenteDe(sessionID, taskID, parentTaskID string, depth int, event subagent.Evento) {
 	if taskID == "" {
 		return
 	}
@@ -21,7 +29,7 @@ func (a *Agente) AvisarAtividadeSubagente(sessionID, taskID string, event subage
 	}
 	r := s.childRenderers[taskID]
 	if r == nil {
-		r = &acpRenderer{a: a, w: a.wire, session: s.id, childID: taskID, ids: make(map[string]string)}
+		r = &acpRenderer{a: a, w: a.wire, session: s.id, childID: taskID, parentID: parentTaskID, depth: depth, ids: make(map[string]string)}
 		s.childRenderers[taskID] = r
 	}
 	a.mu.Unlock()

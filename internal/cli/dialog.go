@@ -392,9 +392,9 @@ func (t *screen) openSkillsDialog() {
 func (t *screen) openTasksDialog() {
 	var items []dialogItem
 	if t.src != nil {
-		for _, tk := range t.src.tasks() {
+		for _, tk := range treeOrder(t.src.tasks()) {
 			tk := tk
-			items = append(items, dialogItem{title: tk.ID + "  " + oneLine(tk.Prompt, 60), desc: tk.Estado,
+			items = append(items, dialogItem{title: taskTitle(&tk, 60), desc: tk.Estado,
 				footer: taskDuration(&tk), current: tk.TerminadaEm.IsZero(), value: tk.ID})
 		}
 	}
@@ -428,6 +428,9 @@ func (t *screen) updateSubagentDialog(d *dialog) {
 			status += " · " + taskDuration(&task)
 		}
 		d.title = "Subagent " + task.ID + " · " + status
+		if task.Dono != "" {
+			d.title += " · from " + task.Dono
+		}
 		width := max(20, min(d.size, max(20, t.w-2))-8)
 		maxRows := t.dialogTextRows(d)
 		atBottom := d.off >= max(0, d.taskLines-maxRows)
@@ -445,7 +448,7 @@ func (t *screen) updateSubagentDialog(d *dialog) {
 
 // cycleSubagentDialog moves the inspector to the next/previous task (tab).
 func (t *screen) cycleSubagentDialog(d *dialog, direction int) {
-	tasks := t.src.tasks()
+	tasks := treeOrder(t.src.tasks())
 	if d == nil || d.taskID == "" || len(tasks) < 2 {
 		return
 	}
