@@ -53,8 +53,45 @@ func loadImage(path string) ([]byte, string, error) {
 		return nil, "", err
 	}
 	data, mime = fitImage(data, mime, maxImageSide)
+	data, mime = fitBytes(data, mime, maxImageBytes)
 	fitCache.Store(key, fitted{data, mime})
 	return data, mime, nil
+}
+
+// maxImageBytes caps the encoded image a request carries. Anthropic refuses
+// an image whose base64 exceeds 5 MB, and base64 grows the bytes by 4/3, so
+// 3.5 MB of raw data leaves a margin. Dimensions alone do not bound it: a
+// detailed 2880x1800 PNG weighs 6.7 MB.
+const maxImageBytes = 3_500_000
+
+// fitBytes returns the image re-encoded under maxBytes: first as JPEG at
+// the same size (photos and renders shrink several times), then halving the
+// pixel count until it fits. Transparent areas become white. Images already
+// under the cap, and those that cannot be decoded, pass through unchanged.
+func fitBytes(data []byte, mime string, maxBytes int) ([]byte, string) {
+	if len(data) <= maxBytes {
+		return data, mime
+	}
+	img, _, err := image.Decode(bytes.NewReader(data))
+	if err != nil {
+		return data, mime
+	}
+	b := img.Bounds()
+	w, h := b.Dx(), b.Dy()
+	for range 8 {
+		dst := image.NewRGBA(image.Rect(0, 0, w, h))
+		xdraw.Draw(dst, dst.Bounds(), image.White, image.Point{}, xdraw.Src)
+		xdraw.CatmullRom.Scale(dst, dst.Bounds(), img, b, xdraw.Over, nil)
+		var out bytes.Buffer
+		if jpeg.Encode(&out, dst, &jpeg.Options{Quality: 85}) != nil {
+			return data, mime
+		}
+		if out.Len() <= maxBytes || w <= 64 || h <= 64 {
+			return out.Bytes(), "image/jpeg"
+		}
+		w, h = max(1, w*7/10), max(1, h*7/10) // ~half the pixels per step
+	}
+	return data, mime
 }
 
 // fitImage returns the image with its longest side at most maxSide. Images

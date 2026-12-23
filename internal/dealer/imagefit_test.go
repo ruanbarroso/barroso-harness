@@ -71,3 +71,39 @@ func TestUserPartsResizesOversizedImage(t *testing.T) {
 		t.Fatalf("height %d", cfg.Height)
 	}
 }
+
+func noisyPNG(t *testing.T, w, h int) []byte {
+	t.Helper()
+	img := image.NewRGBA(image.Rect(0, 0, w, h))
+	seed := uint32(1)
+	for i := range img.Pix {
+		seed = seed*1664525 + 1013904223
+		img.Pix[i] = byte(seed >> 24)
+	}
+	var b bytes.Buffer
+	if err := png.Encode(&b, img); err != nil {
+		t.Fatal(err)
+	}
+	return b.Bytes()
+}
+
+func TestFitBytesShrinksHeavyPNG(t *testing.T) {
+	in := noisyPNG(t, 1600, 1000) // random noise: ~6.4 MB as PNG, within maxImageSide
+	if len(in) <= maxImageBytes {
+		t.Fatalf("fixture too small: %d", len(in))
+	}
+	out, mime := fitBytes(in, "image/png", maxImageBytes)
+	if len(out) > maxImageBytes || mime != "image/jpeg" {
+		t.Fatalf("got %d bytes, %s", len(out), mime)
+	}
+	if _, format, err := image.DecodeConfig(bytes.NewReader(out)); err != nil || format != "jpeg" {
+		t.Fatalf("%v %s", err, format)
+	}
+}
+
+func TestFitBytesKeepsLightImage(t *testing.T) {
+	in := pngBytes(t, 2000, 2000)
+	if out, mime := fitBytes(in, "image/png", maxImageBytes); !bytes.Equal(out, in) || mime != "image/png" {
+		t.Fatal("light image must pass through untouched")
+	}
+}
