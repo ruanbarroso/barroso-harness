@@ -187,15 +187,25 @@ type job struct {
 	// Notice of the end (jobnotice.go). set is fixed before the process starts.
 	set      *JobSet
 	end      time.Time
-	mu       sync.Mutex // guards bg, consumed, notified
+	mu       sync.Mutex // guards note, bg, consumed, notified, journal
 	bg       bool       // runs in the background: the agent is told when it ends
 	consumed bool       // the model already read the result
 	notified bool
+	journal  Journal // records the end in the session log; nil when not persisted
+	key      string  // identity of the job in that log
+}
+
+// why is the note of a job the harness ended. A timer may set it from another
+// goroutine.
+func (j *job) why() string {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	return j.note
 }
 
 // code is the exit code as the model sees it.
 func (j *job) code() int {
-	if j.note != "" && j.exit < 0 {
+	if j.why() != "" && j.exit < 0 {
 		return 124
 	}
 	return j.exit
@@ -241,9 +251,11 @@ func startJob(command, dir string, sink func(string), set *JobSet) (*job, error)
 // kill ends the whole process tree and waits (bounded) for Wait to return.
 func (j *job) kill(note string) {
 	j.killOnce.Do(func() {
+		j.mu.Lock()
 		if j.note == "" {
 			j.note = note
 		}
+		j.mu.Unlock()
 		if j.cmd.Process != nil {
 			killTree(j.cmd.Process.Pid)
 		}
@@ -265,13 +277,10 @@ func (j *job) finished() bool {
 
 // result is the final text of a finished job.
 func (j *job) result() string {
-	code := j.exit
-	if j.note != "" && code < 0 {
-		code = 124 // the timeout(1) convention, as Codex reports it
-	}
-	s := fmt.Sprintf("exit_code: %d\nstdout+stderr:\n%s", code, j.out.render(true))
-	if j.note != "" {
-		s += "\n[" + j.note + "]"
+	// 124 for a killed job: the timeout(1) convention, as Codex reports it.
+	s := fmt.Sprintf("exit_code: %d\nstdout+stderr:\n%s", j.code(), j.out.render(true))
+	if note := j.why(); note != "" {
+		s += "\n[" + note + "]"
 	}
 	return s
 }
@@ -292,21 +301,45 @@ func (j *job) status(why string) string {
 	if j.out.path != "" {
 		sb.WriteString("full output file: " + j.out.path + "\n")
 	}
-	// Steer the agent AWAY from parking the turn on a wait. A turn blocked in
-	// shell_output does nothing else (Zoe, 13/11: waits of 5-10 min on a
-	// saturated machine); the end of the job is reported on its own.
-	sb.WriteString("The job keeps running and you will be told when it ends: do other work now, and look at progress by reading the output file")
-	if j.out.path == "" {
-		sb.WriteString(" (shell_output with waitSecs 0 peeks)")
-	}
-	fmt.Fprintf(&sb, ". Use shell_output {\"jobID\":%q} only when nothing else is left to do (waits are capped at %d s), or shell_kill to stop it.", j.id, int(maxOutputWait/time.Second))
+	sb.WriteString(jobGuidance(j.id, j.set.Acorda()))
 	return sb.String()
+}
+
+// killAfter bounds a background job: the "timeout" of a watcher is its
+// deadline.
+func (j *job) killAfter(d time.Duration) {
+	go func() {
+		t := time.NewTimer(d)
+		defer t.Stop()
+		select {
+		case <-j.done:
+		case <-t.C:
+			if !j.finished() {
+				j.kill(fmt.Sprintf("timed out after %s (timeout) and was killed with its child processes; output above is partial — start it again with a larger timeout, or without one", durText(d)))
+			}
+		}
+	}()
 }
 
 func register(j *job) {
 	jobsMu.Lock()
 	jobs[j.id] = j
 	jobsMu.Unlock()
+}
+
+// lookupOwnJob finds a job started by the session of ctx: one session must not
+// read, stop or consume another's job (its owner would never be told).
+func lookupOwnJob(ctx context.Context, id string) (*job, bool) {
+	j, ok := lookupJob(id)
+	if !ok || j.set != jobSetFrom(ctx) {
+		return nil, false
+	}
+	return j, true
+}
+
+func unknownJob(id string) error {
+	return fmt.Errorf("unknown job %q. Call shell_output with no arguments to list job ids. If you were waiting for it and it is not listed, "+
+		"it no longer exists (the harness may have restarted): start it again.", id)
 }
 
 func lookupJob(id string) (*job, bool) {
@@ -340,23 +373,34 @@ func runForeground(ctx context.Context, j *job, timeout time.Duration, auto bool
 			return j.result()
 		case <-tick.C:
 			if inactivityTimeout > 0 && j.out.idleFor() >= inactivityTimeout {
-				j.kill(fmt.Sprintf("no output for %s: killed with its child processes as stuck (it may be waiting for input — pass flags like --yes/-y, or run it with background:true if it is a server)", inactivityTimeout))
+				j.kill(fmt.Sprintf("no output for %s: killed with its child processes as stuck (it may be waiting for input — pass flags like --yes/-y)."+silenceHint, durText(inactivityTimeout)))
 				return j.result()
 			}
 			if auto && autoBackground > 0 && time.Since(j.start) >= autoBackground {
 				register(j)
 				j.markBackground()
-				go watchInactive(j)
-				return j.status(fmt.Sprintf("still running after %s: moved to the background so the turn is not blocked; it keeps running", autoBackground))
+				go watchInactive(j, inactivityTimeout)
+				return j.status(autoBackgroundNote())
 			}
 		}
 	}
 }
 
+// autoBackgroundNote warns that a job moved to the background on its own is
+// still bound by the silence kill.
+func autoBackgroundNote() string {
+	s := "moved to the background after " + durText(autoBackground) + "."
+	if inactivityTimeout > 0 {
+		s += fmt.Sprintf(" WARNING: it was not started with background:true, so it is killed if it prints nothing for %s. "+
+			"For a timer or watcher, shell_kill it and start it again with \"background\": true.", durText(inactivityTimeout))
+	}
+	return s
+}
+
 // watchInactive keeps the inactivity bound on a job that was moved to the
 // background automatically (it was meant to finish; a quiet one is stuck).
-func watchInactive(j *job) {
-	if inactivityTimeout <= 0 {
+func watchInactive(j *job, limit time.Duration) {
+	if limit <= 0 {
 		return
 	}
 	tick := time.NewTicker(time.Second)
@@ -366,8 +410,8 @@ func watchInactive(j *job) {
 		case <-j.done:
 			return
 		case <-tick.C:
-			if j.out.idleFor() >= inactivityTimeout {
-				j.kill(fmt.Sprintf("no output for %s in the background: killed with its child processes as stuck", inactivityTimeout))
+			if j.out.idleFor() >= limit {
+				j.kill(fmt.Sprintf("no output for %s in the background: killed with its child processes as stuck."+silenceHint, durText(limit)))
 				return
 			}
 		}
@@ -391,23 +435,25 @@ func waitJob(ctx context.Context, j *job, wait time.Duration) string {
 		rest := j.out.unread()
 		res := j.result()
 		if len(res) > outputCap { // already shown in pieces: give the end + file
-			res = fmt.Sprintf("exit_code: %d\nnew output:\n%s", j.exit, rest)
+			res = fmt.Sprintf("exit_code: %d\nnew output:\n%s", j.code(), rest)
 		}
 		return fmt.Sprintf("%s finished after %s\n%s", j.id, time.Since(j.start).Round(time.Second), res)
 	}
 	return j.status("")
 }
 
-// listJobs describes the jobs still registered.
-func listJobs() string {
+// listJobs describes the jobs of set still registered.
+func listJobs(set *JobSet) string {
 	jobsMu.Lock()
 	defer jobsMu.Unlock()
-	if len(jobs) == 0 {
-		return "no background jobs"
-	}
 	ids := make([]string, 0, len(jobs))
-	for id := range jobs {
-		ids = append(ids, id)
+	for id, j := range jobs {
+		if j.set == set {
+			ids = append(ids, id)
+		}
+	}
+	if len(ids) == 0 {
+		return "no background jobs"
 	}
 	sort.Strings(ids)
 	var b bytes.Buffer
@@ -415,7 +461,7 @@ func listJobs() string {
 		j := jobs[id]
 		state := "running"
 		if j.finished() {
-			state = fmt.Sprintf("finished (exit %d)", j.exit)
+			state = fmt.Sprintf("finished (exit %d)", j.code())
 		}
 		fmt.Fprintf(&b, "%s  %s  %s  %s\n", id, state, time.Since(j.start).Round(time.Second), j.command)
 	}
@@ -432,6 +478,9 @@ func KillJobs() {
 	jobsMu.Unlock()
 	for _, j := range list {
 		if !j.finished() {
+			// No notice and no "ended" record: on resume the model is told
+			// this job was lost.
+			j.silence()
 			j.kill("killed: the agent is shutting down")
 		}
 	}

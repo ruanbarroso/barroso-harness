@@ -85,31 +85,21 @@ func truncateMiddle(s string, limit int) string {
 
 // ── shell ─────────────────────────────────────────────────────────
 
+// minTimeoutMs rejects a "timeout" that was meant in seconds. A variable so
+// tests can use short timeouts.
+var minTimeoutMs = 1000
+
 func specTerminalRun() Spec {
 	return Spec{
-		Name: "shell",
-		Description: "Execute a shell command and return its output. " +
-			shellNote() +
-			" Quote file paths containing spaces or special characters. Prefer dedicated tools over shell commands " +
-			"when possible (use grep to search contents, glob to find files, read to read and edit to change); " +
-			"use this tool for builds, tests, git, package managers and running programs. " +
-			"Yolo mode: no approval prompt; the local process privileges apply. " +
-			"Returns merged stdout+stderr with exit_code. Rely on automatic truncation unless filtering the output " +
-			"is more useful (huge output is saved to a file whose path is given). " +
-			"Commands accept an optional timeout; a foreground command still running after ~60 s is moved to the " +
-			"background and you get its jobID and output so far (wait/read with shell_output, stop with shell_kill). " +
-			"A foreground command that prints nothing for 5 minutes is treated as stuck and killed. " +
-			"For servers/watchers pass background:true (they are never killed for silence). " +
-			"You are TOLD when a background job ends: a new turn starts with its exit code and output, so do not poll or block on it. " +
-			"To wait for something (e.g. a reply from someone) start a background timer (`" + sleepHint() + "`), tell the user what you wait for and until when, and end your turn; " +
-			"you are woken when the timer ends. Keep a retry limit. Never use a sub-agent just to wait.",
+		Name:        "shell",
+		Description: shellDescription(runtime.GOOS),
 		Schema: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
 				"command":    map[string]any{"type": "string", "description": "command to run"},
 				"workdir":    map[string]any{"type": "string", "description": "working directory (default: the agent's cwd)"},
-				"timeout":    map[string]any{"type": "integer", "description": "optional timeout in milliseconds; the command is killed when it passes it (default none; 0 = none)"},
-				"background": map[string]any{"type": "boolean", "description": "start it as a background job and return immediately (servers, watchers, long jobs)"},
+				"timeout":    map[string]any{"type": "integer", "description": "MILLISECONDS; kills the command when it passes. Omit for no limit."},
+				"background": map[string]any{"type": "boolean", "description": "true = run as a background job and wake me with a [shell] message when it exits. Required for timers, watchers, servers and anything longer than a few minutes."},
 			},
 			"required": []string{"command"},
 		},
@@ -120,12 +110,16 @@ func specTerminalRun() Spec {
 				Timeout    int    `json:"timeout"`
 				Background bool   `json:"background"`
 			}
-			if err := json.Unmarshal(raw, &c); err != nil {
-				return "", fmt.Errorf("invalid input: %w", err)
+			params := []argSpec{{"command", "string"}, {"workdir", "string"}, {"timeout", "integer"}, {"background", "boolean"}}
+			if err := decodeShellArgs("shell", params, raw, &c); err != nil {
+				return "", err
 			}
 			c.Command = strings.TrimSpace(c.Command)
 			if c.Command == "" {
 				return "", fmt.Errorf("empty command")
+			}
+			if c.Timeout > 0 && c.Timeout < minTimeoutMs {
+				return "", fmt.Errorf("timeout is in MILLISECONDS: %d means %g s. For 10 minutes send 600000.", c.Timeout, float64(c.Timeout)/1000)
 			}
 			if pid, hit := killsProtected(c.Command, ProtectedPIDs()); hit {
 				return fmt.Sprintf("refused: PID %d is this agent or one of its ancestors (the shell/terminal/connector hosting this session); killing it ends the session. Exclude it and run again.", pid), nil
@@ -142,26 +136,29 @@ func specTerminalRun() Spec {
 			if err != nil {
 				return fmt.Sprintf("exit_code: -1\nstart failed: %v", err), nil
 			}
+			timeout := time.Duration(c.Timeout) * time.Millisecond
 			if c.Background {
 				j.background = true
 				register(j)
 				j.markBackground()
-				return j.status("started in the background"), nil
+				why := "started in the background"
+				if timeout > 0 {
+					j.killAfter(timeout)
+					why += fmt.Sprintf("; it is killed after %s (timeout)", durText(timeout))
+				}
+				return j.status(why) + detachNote(c.Command), nil
 			}
 			// An explicit timeout is the model asking for a hard bound: honor it
 			// and do not auto-background.
-			return runForeground(ctx, j, time.Duration(c.Timeout)*time.Millisecond, c.Timeout <= 0), nil
+			return runForeground(ctx, j, timeout, c.Timeout <= 0) + detachNote(c.Command), nil
 		},
 	}
 }
 
 func specTerminalOutput() Spec {
 	return Spec{
-		Name: "shell_output",
-		Description: "Waits for a background shell job and returns its new output, or its final exit_code when it ended. " +
-			"Without jobID lists the jobs. Waits up to waitSecs (default 60, max 300). " +
-			"A turn blocked here does no other work, and you do NOT need it to learn that a job ended: you are notified with a new turn. " +
-			"Do other work first, follow progress by reading the job's output file, and wait here only when nothing else is left.",
+		Name:        "shell_output",
+		Description: shellOutputDescription,
 		Schema: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
@@ -174,17 +171,16 @@ func specTerminalOutput() Spec {
 				JobID string `json:"jobID"`
 				Wait  *int   `json:"waitSecs"`
 			}
-			if len(raw) > 0 {
-				if err := json.Unmarshal(raw, &c); err != nil {
-					return "", fmt.Errorf("invalid input: %w", err)
-				}
+			params := []argSpec{{"jobID", "string"}, {"waitSecs", "integer"}}
+			if err := decodeShellArgs("shell_output", params, raw, &c); err != nil {
+				return "", err
 			}
 			if c.JobID == "" {
-				return listJobs(), nil
+				return listJobs(jobSetFrom(ctx)), nil
 			}
-			j, ok := lookupJob(c.JobID)
+			j, ok := lookupOwnJob(ctx, c.JobID)
 			if !ok {
-				return "", fmt.Errorf("unknown job %q (it may have been reported finished already); call shell_output without jobID to list", c.JobID)
+				return "", unknownJob(c.JobID)
 			}
 			wait := defaultOutputWait
 			if c.Wait != nil {
@@ -198,7 +194,7 @@ func specTerminalOutput() Spec {
 func specTerminalKill() Spec {
 	return Spec{
 		Name:        "shell_kill",
-		Description: "Stops a background shell job and its child processes, returning its final output.",
+		Description: shellKillDescription,
 		Schema: map[string]any{
 			"type":       "object",
 			"properties": map[string]any{"jobID": map[string]any{"type": "string"}},
@@ -208,12 +204,12 @@ func specTerminalKill() Spec {
 			var c struct {
 				JobID string `json:"jobID"`
 			}
-			if err := json.Unmarshal(raw, &c); err != nil {
-				return "", fmt.Errorf("invalid input: %w", err)
+			if err := decodeShellArgs("shell_kill", []argSpec{{"jobID", "string"}}, raw, &c); err != nil {
+				return "", err
 			}
-			j, ok := lookupJob(c.JobID)
+			j, ok := lookupOwnJob(ctx, c.JobID)
 			if !ok {
-				return "", fmt.Errorf("unknown job %q", c.JobID)
+				return "", unknownJob(c.JobID)
 			}
 			if !j.finished() {
 				j.kill("killed by shell_kill")
@@ -221,23 +217,6 @@ func specTerminalKill() Spec {
 			return waitJob(ctx, j, 0), nil
 		},
 	}
-}
-
-// shellNote describes the shell the shell tool uses on this platform.
-func shellNote() string {
-	if runtime.GOOS == "windows" {
-		return "On this machine (Windows) the command runs via `cmd /C`: use cmd.exe syntax (dir, type, set, &&, double quotes), " +
-			"or `powershell -NoProfile -Command \"...\"` for PowerShell; POSIX tools like grep/sed/ls may not exist."
-	}
-	return "The command runs via `bash -c`."
-}
-
-// sleepHint is an example of a timer command for this platform.
-func sleepHint() string {
-	if runtime.GOOS == "windows" {
-		return "powershell -NoProfile -Command Start-Sleep 600"
-	}
-	return "sleep 600"
 }
 
 // ShellName is the shell the shell tool uses on this platform, for the system prompt.
