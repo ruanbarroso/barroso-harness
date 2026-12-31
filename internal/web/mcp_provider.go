@@ -163,6 +163,7 @@ func (p *ProvedorMCP) call(ctx context.Context, timeout time.Duration, kind tool
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	turn := ctx
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
@@ -175,7 +176,9 @@ func (p *ProvedorMCP) call(ctx context.Context, timeout time.Duration, kind tool
 		text, err = p.callOnce(ctx, kind, build)
 	}
 	if err != nil {
-		p.fail()
+		if turn.Err() == nil { // the user's Esc is not the provider's fault
+			p.fail()
+		}
 		return "", fmt.Errorf("%s: %w", p.Nome, err)
 	}
 	return text, nil

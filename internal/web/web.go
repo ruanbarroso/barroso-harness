@@ -95,12 +95,11 @@ func cleanHTML(body []byte) (title, text string) {
 
 		case stateRaw, stateTitle:
 			// Inside script/style/title only the closing tag matters.
-			if s[i] == '<' {
-				name, closing, _, next := readTag(s, i)
-				if closing && name == closer {
-					state = stateText
-					closer = ""
-				}
+			// A "<" of the script itself ("i<n", "<b>") is not a tag: only
+			// "</" followed by the name closes.
+			if s[i] == '<' && i+2+len(closer) <= len(s) && s[i+1] == '/' && strings.EqualFold(s[i+2:i+2+len(closer)], closer) {
+				_, _, _, next := readTag(s, i)
+				state, closer = stateText, ""
 				i = next
 				continue
 			}
@@ -110,7 +109,7 @@ func cleanHTML(body []byte) (title, text string) {
 			i++
 
 		default:
-			if s[i] != '<' {
+			if s[i] != '<' || !startsTag(s, i) {
 				txt.WriteByte(s[i])
 				i++
 				continue
@@ -138,6 +137,15 @@ func cleanHTML(body []byte) (title, text string) {
 		}
 	}
 	return norm(tb.String()), norm(txt.String())
+}
+
+// startsTag reports a "<" that opens markup; "x < 10" and "<=" are text.
+func startsTag(s string, i int) bool {
+	if i+1 >= len(s) {
+		return false
+	}
+	c := s[i+1]
+	return c == '/' || c == '!' || c == '?' || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z'
 }
 
 // readTag reads the tag starting at s[i] (s[i] == '<') and returns the

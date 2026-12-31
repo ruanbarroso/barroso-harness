@@ -1,6 +1,7 @@
 package web
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -188,7 +189,7 @@ func oneLine(s string, max int) string {
 	noTags := strings.Join(strings.Fields(stripHTMLTags(s)), " ")
 	s = strings.Join(strings.Fields(html.UnescapeString(noTags)), " ")
 	if len(s) > max {
-		return s[:max] + "…"
+		return truncateBytes(s, max) + "…"
 	}
 	return s
 }
@@ -222,7 +223,7 @@ func fetchContent(ct string, data []byte) (string, error) {
 		if s := strings.TrimSpace(string(data)); strings.HasPrefix(s, "{") || strings.HasPrefix(s, "[") {
 			return prettyJSON(data)
 		}
-		return norm(string(data)), nil
+		return string(data), nil
 	case "application/json", "text/json":
 		return prettyJSON(data)
 	case "text/html", "application/xhtml+xml":
@@ -232,22 +233,19 @@ func fetchContent(ct string, data []byte) (string, error) {
 		}
 		return title + "\n" + text, nil
 	case "text/plain", "text/markdown", "text/x-markdown":
-		return norm(string(data)), nil
+		return string(data), nil // line breaks and indentation are content
 	default:
 		return "", fmt.Errorf("unsupported content-type %q (only text/html, application/json and plain text)", mediaType)
 	}
 }
 
 // prettyJSON re-indents the JSON and returns it whole (no truncation: the
-// cap is applied later, by wrap).
+// cap is applied later, by wrap). The bytes are only re-spaced: decoding
+// into values would round large integers.
 func prettyJSON(data []byte) (string, error) {
-	var v any
-	if err := json.Unmarshal(data, &v); err != nil {
+	var b bytes.Buffer
+	if err := json.Indent(&b, bytes.TrimSpace(data), "", "  "); err != nil {
 		return "", fmt.Errorf("invalid JSON: %w", err)
 	}
-	b, err := json.MarshalIndent(v, "", "  ")
-	if err != nil {
-		return "", fmt.Errorf("JSON failed to serialize back: %w", err)
-	}
-	return string(b), nil
+	return b.String(), nil
 }
