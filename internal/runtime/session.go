@@ -435,7 +435,12 @@ func (s *Session) SendWithImages(ctx context.Context, r Renderer, cwd, prompt st
 	}
 	hookCtx := hooks.Context
 	working := append([]dealer.Mensagem(nil), s.history...)
-	working = append(working, dealer.Mensagem{Role: "user", Conteudo: prompt, Images: images, HookContext: hookCtx})
+	// A prompt being tried again is already in the transcript (prompt_mark.go).
+	mark := promptMarkFrom(ctx)
+	repeated := mark.pending(s.history)
+	if !repeated {
+		working = append(working, dealer.Mensagem{Role: "user", Conteudo: prompt, Images: images, HookContext: hookCtx})
+	}
 	// The turn is never thrown away. Whatever way Send exits from here on —
 	// final answer, provider error after the retries, timeout, cancellation,
 	// guardrail — the history keeps the user prompt and every round that
@@ -447,7 +452,12 @@ func (s *Session) SendWithImages(ctx context.Context, r Renderer, cwd, prompt st
 	// with 15 tool rounds, and "prossiga" got an answer to the turn before).
 	// A failed attempt itself never enters working: retries re-send the same
 	// list and only a valid response replaces anything.
-	defer func() { s.history = working }()
+	defer func() {
+		s.history = working
+		if mark != nil {
+			mark.end = len(working)
+		}
+	}()
 	floor := 0
 	// Consecutive cuts at the output limit, and the limit of the retry when the
 	// cut came back empty (the model spent everything thinking).
@@ -491,7 +501,12 @@ func (s *Session) SendWithImages(ctx context.Context, r Renderer, cwd, prompt st
 	if hookCtx != "" {
 		userEvent["hook_context"] = hookCtx
 	}
-	s.record("user_message", userEvent)
+	if !repeated {
+		s.record("user_message", userEvent)
+	}
+	if mark != nil {
+		mark.Recorded = true
+	}
 
 	// No cycle limit: the turn runs until the model answers with text or the
 	// user interrupts it (Esc / Ctrl+C cancels ctx).
