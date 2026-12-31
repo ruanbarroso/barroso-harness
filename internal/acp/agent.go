@@ -467,11 +467,17 @@ func (a *Agente) replay(w io.Writer, sessionID string, h []dealer.Mensagem) {
 			}
 			upd := map[string]any{"toolCallId": id, "status": status}
 			if echo := shortEcho(m.Conteudo); echo != "" {
-				upd["content"] = []map[string]any{{"type": "text", "text": echo}}
+				upd["content"] = toolContent(echo)
 			}
 			r.emit("tool_call_update", upd)
 		}
 	}
+}
+
+// toolContent is the ACP shape of a tool call's output: a list of
+// ToolCallContent, each wrapping a content block.
+func toolContent(text string) []map[string]any {
+	return []map[string]any{{"type": "content", "content": map[string]any{"type": "text", "text": text}}}
 }
 
 // shortEcho truncates replayed output: the client is redrawing history, it
@@ -798,7 +804,7 @@ func (r *acpRenderer) ToolTerminou(id, _, _, output string, _ time.Duration, fai
 	}
 	upd := map[string]any{"toolCallId": toolCallID, "status": status}
 	if echo := shortEcho(output); echo != "" {
-		upd["content"] = []map[string]any{{"type": "text", "text": echo}}
+		upd["content"] = toolContent(echo)
 	}
 	r.emitTagged("tool_call", "tool_call_update", upd)
 }
@@ -815,7 +821,7 @@ func (r *acpRenderer) Eco(output string) {
 	}
 	r.emit("tool_call_update", map[string]any{
 		"toolCallId": id,
-		"content":    []map[string]any{{"type": "text", "text": output}},
+		"content":    toolContent(output),
 	})
 }
 
