@@ -528,7 +528,7 @@ func (s *Session) SendWithImages(ctx context.Context, r Renderer, cwd, prompt st
 		if s.day.IsZero() {
 			s.day = time.Now()
 		}
-		system := systemPromptDepth(cwd, baroMD, hasTool(list, "subagent"), s.day, deferred, s.depth)
+		system := systemPromptDepth(cwd, baroMD, hasTool(list, "subagent"), s.day, deferred, s.depth, s.jobs.Acorda())
 		requestHistory := working
 
 		// Measured without the image bytes: see dealer.CorpoEstimativa.
@@ -1266,12 +1266,12 @@ func hasTool(list []tools.Spec, name string) bool {
 // systemPrompt builds the turn's system message: identity, real environment
 // facts, tool policy and working style, then BARROSO.md.
 func systemPrompt(cwd, baroMD string, canSpawn bool, now time.Time, deferred string) string {
-	return systemPromptDepth(cwd, baroMD, canSpawn, now, deferred, 0)
+	return systemPromptDepth(cwd, baroMD, canSpawn, now, deferred, 0, true)
 }
 
 // systemPromptDepth is systemPrompt plus the agent's depth identity. Depth 0
 // (the root) yields exactly the root prompt.
-func systemPromptDepth(cwd, baroMD string, canSpawn bool, now time.Time, deferred string, depth int) string {
+func systemPromptDepth(cwd, baroMD string, canSpawn bool, now time.Time, deferred string, depth int, wakes bool) string {
 	// Order matters for the provider's prompt cache, which matches the request
 	// prefix byte for byte: the text that never changes goes first, BARROSO.md
 	// next, and the environment (cwd, date) last. The date is the session's
@@ -1280,7 +1280,8 @@ func systemPromptDepth(cwd, baroMD string, canSpawn bool, now time.Time, deferre
 	var sb strings.Builder
 	sb.WriteString("You are the Barroso Harness agent, a coding agent running locally on the user's machine. " +
 		"Your tools execute immediately, without asking for approval (YOLO mode): act decisively, but think before destructive actions. " +
-		"You help with software engineering tasks: reading and changing code, running builds and tests, using git, investigating problems.\n")
+		"You help with software engineering tasks and with any other task your tools allow, including waiting, scheduled and monitoring tasks: " +
+		"reading and changing code, running builds and tests, using git, investigating problems.\n")
 	sb.WriteString(identidadeProfundidade(depth))
 
 	sb.WriteString("\n## Tool policy\n" +
@@ -1297,6 +1298,8 @@ func systemPromptDepth(cwd, baroMD string, canSpawn bool, now time.Time, deferre
 	if canSpawn && podeDelegar(depth) {
 		sb.WriteString("- subagent is available: use it for independent work that can proceed in parallel, at most once per turn, and end your turn right after spawning.\n")
 	}
+
+	sb.WriteString(waitingSection(goruntime.GOOS, wakes, canSpawn && podeDelegar(depth)))
 
 	sb.WriteString("\n## Progress updates\n" +
 		"- For substantial, multi-step tasks, keep the user informed with brief, user-visible progress updates at meaningful milestones. Before a lengthy phase of tool work, send one concise, concrete sentence about what you are checking or doing; after significant progress, briefly say what you found and what you are tackling next.\n" +
@@ -1320,7 +1323,7 @@ func systemPromptDepth(cwd, baroMD string, canSpawn bool, now time.Time, deferre
 	if deferred != "" {
 		sb.WriteString("\n## Deferred tools\n" +
 			"These tools are not in your function list. Get a tool's full parameter schema with tool_search, then run it with tool_call " +
-			"(skip the search when the line below is enough to fill its arguments). Tools added later are announced by [system update].\n" + deferred)
+			"(each line shows name(parameters), ? = optional; skip the search only if the parameter names are enough to fill its arguments). Tools added later are announced by [system update].\n" + deferred)
 	}
 
 	if baroMD != "" {
