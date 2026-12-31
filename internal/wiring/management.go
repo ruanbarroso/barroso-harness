@@ -30,6 +30,8 @@ import (
 type mcpState struct {
 	cfg    config.MCPServidor
 	client *mcp.Cliente // nil when it did not connect
+	cancel context.CancelFunc
+	specs  []tools.Spec // as published, before attach
 	tools  []string     // names injected into the session
 	err    string       // why it did not connect / list
 }
@@ -69,32 +71,91 @@ func saveMCPServers(list []config.MCPServidor) error {
 }
 
 // connect opens a server and injects its tools; it never fails "outward" —
-// the error stays in the state for mcp_list to show.
-func (m *mcpManager) connect(s config.MCPServidor) *mcpState {
+// the error stays in the state for mcp_list to show. ctx only bounds the
+// connection attempt (Esc on mcp_add): the server itself lives with m.ctx.
+func (m *mcpManager) connect(ctx context.Context, s config.MCPServidor) *mcpState {
+	e := m.dial(ctx, s)
+	m.attach(e)
+	return e
+}
+
+// dial opens a server and lists its tools. It touches no shared state, so
+// several servers can be dialed at once.
+func (m *mcpManager) dial(ctx context.Context, s config.MCPServidor) *mcpState {
 	e := &mcpState{cfg: s}
 	servers := serversFrom([]config.MCPServidor{s})
 	if len(servers) == 0 {
 		e.err = "incomplete configuration: stdio requires command; http requires url"
 		return e
 	}
-	clients, failures := mcp.ConectarTodos(m.ctx, servers)
-	if len(failures) > 0 {
-		e.err = oneLine(failures[0].Err)
+	sctx, cancel := context.WithCancel(m.ctx)
+	stop := context.AfterFunc(ctx, cancel)
+	defer stop()
+	clients, failures := mcp.ConectarTodos(sctx, servers)
+	if len(clients) == 0 {
+		cancel()
+		e.err = "cancelled"
+		if len(failures) > 0 && ctx.Err() == nil {
+			e.err = oneLine(failures[0].Err)
+		}
 		return e
 	}
 	c := clients[0]
-	specs, err := c.Ferramentas(m.ctx)
+	specs, err := c.Ferramentas(sctx)
 	if err != nil {
 		_ = c.Fecha()
+		cancel()
 		e.err = "tools/list: " + oneLine(err)
 		return e
 	}
-	e.client = c
-	for _, sp := range specs {
-		e.tools = append(e.tools, sp.Name)
-	}
-	m.sess.Injetar(specs...)
+	e.client, e.cancel, e.specs = c, cancel, specs
 	return e
+}
+
+// harnessTools are the names injected besides the runtime's own catalog; they
+// may not be there yet when a server connects.
+var harnessTools = []string{"mcp_list", "mcp_add", "mcp_edit", "mcp_remove",
+	"subagent", "subagent_status", "subagent_cancel", "tool_search", "tool_call"}
+
+// attach injects a dialed server's tools. A name another server or the harness
+// already uses is published as server__tool, so both stay callable and
+// removing one server never removes the other's tool.
+func (m *mcpManager) attach(e *mcpState) {
+	taken := map[string]bool{}
+	for _, n := range harnessTools {
+		taken[n] = true
+	}
+	for _, sp := range m.sess.Catalogo("") {
+		taken[sp.Name] = true
+	}
+	e.tools = e.tools[:0]
+	out := make([]tools.Spec, 0, len(e.specs))
+	for _, sp := range e.specs {
+		if taken[sp.Name] {
+			sp.Name = freeName(taken, e.cfg.Nome, sp.Name)
+		}
+		taken[sp.Name] = true
+		e.tools = append(e.tools, sp.Name)
+		out = append(out, sp)
+	}
+	m.sess.Injetar(out...)
+}
+
+// freeName builds server__tool within the providers' name rules.
+func freeName(taken map[string]bool, server, tool string) string {
+	clean := func(r rune) rune {
+		if r == '_' || r == '-' || r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' {
+			return r
+		}
+		return '_'
+	}
+	base := strings.Map(clean, strings.TrimSpace(server)+"__"+tool)
+	name := base[:min(len(base), 64)]
+	for i := 2; taken[name]; i++ {
+		suffix := fmt.Sprintf("_%d", i)
+		name = base[:min(len(base), 64-len(suffix))] + suffix
+	}
+	return name
 }
 
 func (m *mcpManager) register(e *mcpState) {
@@ -138,7 +199,13 @@ func (m *mcpManager) close() error {
 	if len(cs) == 0 {
 		return nil
 	}
-	return mcp.FechaTodos(cs)
+	err := mcp.FechaTodos(cs)
+	for _, e := range m.states {
+		if e.cancel != nil {
+			e.cancel()
+		}
+	}
+	return err
 }
 
 // ── the three tools ───────────────────────────────────────────────────────
@@ -178,7 +245,7 @@ func (m *mcpManager) specEdit() tools.Spec {
 			},
 			"required": []string{"name"},
 		},
-		Exec: func(_ context.Context, _ string, raw json.RawMessage) (string, error) {
+		Exec: func(ctx context.Context, _ string, raw json.RawMessage) (string, error) {
 			var c struct {
 				Name      string             `json:"name"`
 				NewName   string             `json:"new_name"`
@@ -237,7 +304,7 @@ func (m *mcpManager) specEdit() tools.Spec {
 				return "", fmt.Errorf("incomplete configuration: stdio requires command; http requires url")
 			}
 			m.withdraw(old)
-			e := m.connect(s)
+			e := m.connect(ctx, s)
 			if s.Nome != name {
 				delete(m.states, name)
 				for i, n := range m.order {
@@ -274,7 +341,9 @@ func (m *mcpManager) specList() tools.Spec {
 				if mcpType(e.cfg.Tipo) == "stdio" {
 					target = strings.TrimSpace(e.cfg.Command + " " + strings.Join(e.cfg.Args, " "))
 				}
-				if e.client != nil {
+				if e.client != nil && e.client.Falhou() {
+					fmt.Fprintf(&sb, "%s [%s] %s — NOT connected: the server died; it restarts on the next call of one of its tools, or use mcp_edit {\"name\": %q, \"reconnect\": true}\n", n, mcpType(e.cfg.Tipo), target, n)
+				} else if e.client != nil {
 					t := append([]string(nil), e.tools...)
 					sort.Strings(t)
 					fmt.Fprintf(&sb, "%s [%s] %s — connected, %d tools: %s\n", n, mcpType(e.cfg.Tipo), target, len(t), strings.Join(t, ", "))
@@ -306,7 +375,7 @@ func (m *mcpManager) specAdd() tools.Spec {
 			},
 			"required": []string{"name", "type"},
 		},
-		Exec: func(_ context.Context, _ string, raw json.RawMessage) (string, error) {
+		Exec: func(ctx context.Context, _ string, raw json.RawMessage) (string, error) {
 			var s config.MCPServidor
 			if err := json.Unmarshal(raw, &s); err != nil {
 				return "", fmt.Errorf("invalid input: %w", err)
@@ -326,7 +395,7 @@ func (m *mcpManager) specAdd() tools.Spec {
 			if m.states[s.Nome] != nil {
 				return "", fmt.Errorf("server %q already exists: use mcp_edit to change it", s.Nome)
 			}
-			e := m.connect(s)
+			e := m.connect(ctx, s)
 			m.register(e)
 			if err := m.save(m.configs()); err != nil {
 				return "", fmt.Errorf("connected, but did not save to config.json: %w", err)
@@ -380,6 +449,7 @@ func (m *mcpManager) withdraw(e *mcpState) {
 	m.sess.Retirar(e.tools...)
 	if e.client != nil {
 		_ = e.client.Fecha()
+		e.cancel()
 		e.client = nil
 	}
 }
@@ -425,7 +495,7 @@ func (m *mcpManager) reconcile() []string {
 			m.withdraw(old)
 			verb = "edited"
 		}
-		e := m.connect(s)
+		e := m.connect(m.ctx, s)
 		m.register(e)
 		lines = append(lines, "MCP "+describe(e, verb))
 	}
@@ -469,11 +539,8 @@ func (m *mcpManager) refreshChanged() []string {
 			continue
 		}
 		m.sess.Retirar(e.tools...)
-		e.tools = e.tools[:0]
-		for _, sp := range specs {
-			e.tools = append(e.tools, sp.Name)
-		}
-		m.sess.Injetar(specs...)
+		e.specs = specs
+		m.attach(e)
 		lines = append(lines, "MCP "+describe(e, "refreshed its tools"))
 	}
 	return lines
