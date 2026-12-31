@@ -164,7 +164,7 @@ func TestChatLargeLine(t *testing.T) {
 // Responses separately; this pins the explicit Chat wire contract.
 func TestChatBodyContractUnchangedByProtocolField(t *testing.T) {
 	for _, p := range []string{"chat", "chat_completions"} {
-		b, err := Novo(Config{BaseURL: "https://x/v1", Model: "m", Protocol: p, Effort: "low"}).Corpo("sys", []Mensagem{{Role: "user", Conteudo: "hi"}}, nil)
+		b, err := Novo(Config{BaseURL: ZenTestURL, Model: "m", Protocol: p, Effort: "low"}).Corpo("sys", []Mensagem{{Role: "user", Conteudo: "hi"}}, nil)
 		if err != nil {
 			t.Fatal(err)
 		}

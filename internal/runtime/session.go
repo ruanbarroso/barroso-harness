@@ -373,6 +373,7 @@ func (s *Session) StartFresh() {
 func registrarSaida(evento map[string]any, round *dealer.Rodada) {
 	if round != nil && len(round.ResponsesOutput) > 0 {
 		evento["responses_output"] = round.ResponsesOutput
+		evento["responses_origin"] = round.Origin
 	}
 }
 
@@ -382,6 +383,7 @@ func mensagemResposta(round *dealer.Rodada) dealer.Mensagem {
 		Conteudo:        round.Texto,
 		Usage:           round.Usage,
 		ResponsesOutput: round.ResponsesOutput,
+		Origin:          round.Origin,
 	}
 }
 

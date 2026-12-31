@@ -172,6 +172,7 @@ func eventsToMessages(st *store.Store, events []store.Event) []dealer.Mensagem {
 			Images          []string          `json:"images"`
 			HookCtx         string            `json:"hook_context"`
 			ResponsesOutput []json.RawMessage `json:"responses_output"`
+			Origin          string            `json:"responses_origin"`
 			Usage           *struct {
 				PromptTokens    int `json:"prompt_tokens"`
 				OutputTokens    int `json:"output_tokens"`
@@ -194,6 +195,7 @@ func eventsToMessages(st *store.Store, events []store.Event) []dealer.Mensagem {
 			// and only the request to the model joins the two.
 			HookContext:     p.HookCtx,
 			ResponsesOutput: p.ResponsesOutput,
+			Origin:          p.Origin,
 		}
 		if p.Usage != nil {
 			m.Usage = &dealer.Usage{

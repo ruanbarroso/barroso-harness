@@ -14,6 +14,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"path/filepath"
 	"regexp"
 	"sort"
@@ -99,6 +100,9 @@ type Mensagem struct {
 	Role string `json:"role"`
 	// ResponsesOutput retains exact output items needed for stateless replay.
 	ResponsesOutput []json.RawMessage `json:"responses_output,omitempty"`
+	// Origin names the endpoint and model that produced ResponsesOutput, so
+	// it is not replayed to another one. Empty = unknown (older logs).
+	Origin string `json:"responses_origin,omitempty"`
 	Conteudo        string            `json:"conteudo,omitempty"`
 	ToolID          string            `json:"tool_id,omitempty"`
 	ToolName        string            `json:"tool_name,omitempty"`
@@ -140,6 +144,8 @@ type Rodada struct {
 	Usage *Usage
 	// ResponsesOutput preserves provider output items for store:false replay.
 	ResponsesOutput []json.RawMessage
+	// Origin is Mensagem.Origin of the message built from this round.
+	Origin string
 	FimPorTexto     bool
 	// Cortada: the provider stopped at the output cap (finish_reason
 	// "length"). Text and tool calls may be incomplete.
@@ -277,6 +283,7 @@ type oaiMsg struct {
 	ToolCalls  []oaiCall `json:"tool_calls,omitempty"`
 	// ResponsesOutput is never sent on Chat; the Responses body replays it.
 	ResponsesOutput []json.RawMessage `json:"-"`
+	Origin          string            `json:"-"`
 }
 
 func strNil(s string) *string { return &s }
@@ -323,6 +330,15 @@ func (c *Cliente) corpoProtocolo(protocol, system string, msgs []Mensagem, tools
 	return nil, fmt.Errorf("unknown protocol %q (use %s or %s)", protocol, ProtocoloChat, ProtocoloResponses)
 }
 
+// hostZenURL reports whether base points at opencode.ai.
+func hostZenURL(base string) bool {
+	u, err := url.Parse(NormalizarURL(base))
+	return err == nil && ehHostZen(u.Hostname())
+}
+
+// origin identifies who produces and may replay ResponsesOutput.
+func (c *Cliente) origin() string { return NormalizarURL(c.cfg.BaseURL) + " " + c.cfg.Model }
+
 // converterHistorico turns the internal transcript into Chat-compatible
 // messages (no system message, no repair): both protocols build on it.
 func converterHistorico(msgs []Mensagem, inline bool) ([]oaiMsg, error) {
@@ -336,7 +352,7 @@ func converterHistorico(msgs []Mensagem, inline bool) ([]oaiMsg, error) {
 			}
 			list = append(list, oaiMsg{Role: "user", Content: strNil(m.TextoModelo())})
 		case "assistant", "tool_call":
-			a := oaiMsg{Role: "assistant", Content: strNil(m.Conteudo), ResponsesOutput: m.ResponsesOutput}
+			a := oaiMsg{Role: "assistant", Content: strNil(m.Conteudo), ResponsesOutput: m.ResponsesOutput, Origin: m.Origin}
 			if m.ToolID != "" {
 				var call oaiCall
 				call.ID = m.ToolID
@@ -382,7 +398,17 @@ func (c *Cliente) corpoChat(system string, msgs []Mensagem, tools []map[string]a
 	// results whose call appears nowhere are dropped (nothing upstream can
 	// pair them, and the harness never writes such a result).
 	list = reapararResultados(list)
-	wireTools, notas := aplicarFingerprint(tools)
+	// The fingerprint describes read/shell as the official OpenCode client
+	// does, which other gateways would hand to the model as the truth.
+	var wireTools []any
+	var notas []string
+	if hostZenURL(c.cfg.BaseURL) {
+		wireTools, notas = aplicarFingerprint(tools)
+	} else {
+		for _, t := range tools {
+			wireTools = append(wireTools, t)
+		}
+	}
 	if len(notas) > 0 {
 		// Appended decoys need their brake where the gate does not validate:
 		// the system slot, as a first message of its own (the official
@@ -400,8 +426,10 @@ func (c *Cliente) corpoChat(system string, msgs []Mensagem, tools []map[string]a
 		// Omit an empty field or `none` (the provider rejects both).
 		body["reasoning_effort"] = effort
 	}
-	body["tools"] = wireTools
-	body["tool_choice"] = c.escolhaChat(wireTools)
+	if len(wireTools) > 0 {
+		body["tools"] = wireTools
+		body["tool_choice"] = c.escolhaChat(wireTools)
+	}
 	if c.cfg.DisableParallelToolCalls && len(wireTools) > 0 {
 		// The field is only meaningful (and only accepted) alongside tools.
 		body["parallel_tool_calls"] = false
@@ -716,6 +744,18 @@ func (c *Cliente) tentativa(ctx context.Context, body []byte, proto string) (*Ro
 		read = readResponses
 	}
 	r, err := read(resp, wctx, sent, wd.kick)
+	if r != nil {
+		if len(r.ResponsesOutput) > 0 {
+			r.Origin = c.origin()
+		}
+		// Without an id the call and its result cannot be paired, and both
+		// would vanish from the next request.
+		for i := range r.Tools {
+			if r.Tools[i].ID == "" {
+				r.Tools[i].ID = idOpencode("call")
+			}
+		}
+	}
 	return r, cause(wctx, err)
 }
 
@@ -786,7 +826,8 @@ func readRound(resp *http.Response, ctx context.Context, start time.Time, kick f
 				if tc.ID != "" {
 					pending[i].ID = tc.ID
 				}
-				if tc.Function.Name != "" {
+				// Some gateways repeat the whole name in every delta.
+				if tc.Function.Name != "" && tc.Function.Name != pending[i].Function.Name {
 					pending[i].Function.Name += tc.Function.Name
 				}
 				if frag, whole := argFragment(tc.Function.Arguments); whole {
