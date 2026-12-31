@@ -9,6 +9,10 @@ package acp
 //
 // Contract with the client (the Agents connector reads exactly this):
 //
+//   - initialize advertises agentCapabilities._meta["barroso/turnStart"]=true;
+//     before ANY update of a turn the agent starts on its own it emits a
+//     session_info_update with _meta["barroso/turnStart"]={"source":"notice"};
+//     barroso/turnEnd closes it on every exit path, panics included.
 //   - initialize advertises agentCapabilities._meta["barroso/subagentNotices"]=true
 //     when the host wired notices (HabilitarAvisosSubagentes).
 //   - when sub-agents finish, the agent waits for the session's in-flight turn
@@ -22,13 +26,17 @@ package acp
 //
 // A client session/prompt that arrives during a self-started turn goes into
 // the session's prompt queue (prompt_queue.go): it runs as soon as that turn
-// ends. session/cancel cancels the turn in flight (self-started or not).
+// ends. session/cancel cancels the turn in flight; on a self-started turn it
+// also cancels the prompts waiting behind it (to the client they are the turn
+// being stopped).
 
 import (
 	"context"
 	"fmt"
 	"io"
 	"time"
+
+	"github.com/ruanbarroso/barroso-harness/internal/runtime"
 )
 
 // maxNoticeRetries bounds how many times a notice turn that failed (provider
@@ -61,6 +69,14 @@ const SubagentActivityCap = "barroso/subagentActivity"
 
 // SubagentActivityMeta marks a session/update as belonging to one child task.
 const SubagentActivityMeta = "barroso/subagentActivity"
+
+// TurnStartMeta is the _meta key of the session_info_update that opens a turn
+// the agent started on its own, and the capability that announces it.
+const TurnStartMeta = "barroso/turnStart"
+
+// promptKeeper is implemented by a Turno that can record a prompt whose turn
+// never did (runtime.Session does).
+type promptKeeper interface{ KeepPrompt(text string) }
 
 // TurnEndMeta is the _meta key of the session_info_update that closes a turn
 // the agent started on its own.
@@ -123,57 +139,55 @@ func (a *Agente) deliverNotice(s *session, w io.Writer) bool {
 		}
 		a.mu.Lock()
 	}
+	// Checked before fetch, which marks the results delivered.
+	if a.shutting || s.closed {
+		a.mu.Unlock()
+		return false
+	}
 	// A notice whose turn failed earlier is delivered again, together with
 	// whatever finished meanwhile.
-	text := s.retryText
-	s.retryText = ""
+	text, mark := s.retryText, s.retryMark
+	s.retryText, s.retryMark = "", nil
+	fresh := ""
 	if fetch := s.fetch; fetch != nil {
-		if more, ok := fetch(); ok && more != "" {
-			if text != "" {
-				text += "\n" + more
-			} else {
-				text = more
-			}
+		if more, ok := fetch(); ok {
+			fresh = more
 		}
+	}
+	announce := text == "" || mark == nil || !mark.Recorded // not yet shown to the client
+	switch {
+	case fresh == "":
+	case text == "":
+		text, mark, announce = fresh, nil, true
+	case mark != nil && mark.Recorded:
+		// The failed notice is in the history already: only the news goes in.
+		text, mark, announce = fresh, nil, true
+	default:
+		text += "\n" + fresh
+		mark, announce = nil, true
 	}
 	if text == "" {
 		a.mu.Unlock()
 		return false
 	}
+	if mark == nil {
+		mark = &runtime.PromptMark{}
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	s.autoCancel = cancel
 	s.autoIdle = make(chan struct{})
-	a.mu.Unlock()
-
 	a.running.Add(1)
+	a.mu.Unlock()
 	defer a.running.Done()
-	rend := &acpRenderer{a: a, w: w, session: s.id}
-	rend.emit("user_message_chunk", map[string]any{"content": map[string]any{"type": "text", "text": text}})
-	stop := a.keepalive(rend, ctx)
-	err := a.sendGuarded(ctx, s, rend, text)
-	stop()
-	end := map[string]any{"state": "completed"}
-	retry := false
-	if err != nil {
-		end["state"] = "failed"
-		if ctx.Err() != nil {
-			end["state"] = "cancelled"
-		}
-		end["error"] = errorMessage(err)
-		a.logf("acp: sub-agent notice turn of session %s failed: %v", s.id, err)
-		// A turn the client cancelled is a decision; any other failure keeps
-		// the notice pending so the parent still learns the results.
-		retry = ctx.Err() == nil
-	} else {
-		a.logf("acp: sub-agent notice turn of session %s completed", s.id)
-	}
-	rend.emit("session_info_update", map[string]any{"_meta": map[string]any{TurnEndMeta: end}})
+
+	err := a.noticeTurn(ctx, s, w, text, mark, announce)
+	// A turn the client cancelled is a decision; any other failure keeps the
+	// notice pending so the parent still learns the results.
+	retry := err != nil && ctx.Err() == nil
 
 	a.mu.Lock()
 	s.autoCancel = nil
 	cancel()
-	idle := s.autoIdle
-	s.autoIdle = nil
 	var after time.Duration
 	switch {
 	case !retry:
@@ -184,12 +198,27 @@ func (a *Agente) deliverNotice(s *session, w io.Writer) bool {
 		retry = false
 	default:
 		s.noticeRetries++
-		s.retryText = text
+		s.retryText, s.retryMark = text, mark
 		after = noticeBackoff(s.noticeRetries)
 	}
+	// Given up or cancelled before the turn recorded it (blocked by a prompt
+	// hook, for instance): the results must not vanish.
+	if err != nil && !retry && !mark.Recorded {
+		if k, ok := s.turn.(promptKeeper); ok {
+			k.KeepPrompt(text)
+		}
+	}
+	// A model/effort change asked during this turn applies now.
+	a.applyPendingConfigLocked(s)
+	// Prompts cancelled together with this turn are answered after its turnEnd.
+	cancelled := s.cancelled
+	s.cancelled = nil
+	idle := s.autoIdle
+	s.autoIdle = nil
 	wake := s.wake
 	a.mu.Unlock()
 	close(idle)
+	a.discard(cancelled, "cancelled by session/cancel")
 	// Prompts the client sent during this turn run now, before the next notice.
 	a.startAfterAuto(s)
 	if retry {
@@ -205,13 +234,44 @@ func (a *Agente) deliverNotice(s *session, w io.Writer) bool {
 	return true
 }
 
-// sendGuarded runs the notice turn and turns a panic into an error. Without
-// it a panic would kill the delivery loop with the session marked busy
-// forever: no later notice and no client prompt would ever run.
-func (a *Agente) sendGuarded(ctx context.Context, s *session, rend *acpRenderer, text string) (err error) {
+// noticeTurn runs one self-started turn between its turnStart and turnEnd
+// markers. The end marker is deferred: it goes out on every exit path.
+func (a *Agente) noticeTurn(ctx context.Context, s *session, w io.Writer, text string, mark *runtime.PromptMark, announce bool) (err error) {
+	rend := &acpRenderer{a: a, w: w, session: s.id}
+	rend.emit("session_info_update", map[string]any{"_meta": map[string]any{TurnStartMeta: map[string]any{"source": "notice"}}})
+	stop := func() {}
 	defer func() {
 		if r := recover(); r != nil {
 			err = fmt.Errorf("panic in notice turn: %v", r)
+		}
+		stop()
+		end := map[string]any{"state": "completed"}
+		if err != nil {
+			end["state"] = "failed"
+			if ctx.Err() != nil {
+				end["state"] = "cancelled"
+			}
+			end["error"] = errorMessage(err)
+			a.logf("acp: sub-agent notice turn of session %s failed: %v", s.id, err)
+		} else {
+			a.logf("acp: sub-agent notice turn of session %s completed", s.id)
+		}
+		rend.emit("session_info_update", map[string]any{"_meta": map[string]any{TurnEndMeta: end}})
+	}()
+	if announce {
+		rend.emit("user_message_chunk", map[string]any{"content": map[string]any{"type": "text", "text": text}})
+	}
+	stop = a.keepalive(rend, ctx)
+	return a.sendGuarded(runtime.WithPromptMark(ctx, mark), s, rend, text)
+}
+
+// sendGuarded runs a turn and turns a panic into an error. Without it a panic
+// would kill the process, or the delivery loop with the session marked busy
+// forever.
+func (a *Agente) sendGuarded(ctx context.Context, s *session, rend *acpRenderer, text string) (err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			err = fmt.Errorf("panic in turn: %v", r)
 		}
 	}()
 	return s.turn.Send(ctx, rend, s.cwd, text)

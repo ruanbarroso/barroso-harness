@@ -66,18 +66,31 @@ func serveACP(model string) {
 			wakeMu.Unlock()
 		}
 	}
-	factory := func(c config.Config) (acp.Turno, string) {
-		return newACPSession(c, st, cwd, &open, notices)
+	mcpClients := &clientMCP{}
+	// The session's cwd (the client's) is what wiring and sub-agents use.
+	sessionDir := func(dir string) string {
+		if dir == "" {
+			return cwd
+		}
+		return dir
 	}
 	defer func() {
+		mcpClients.close()
 		for _, set := range open {
 			_ = set.Fechar()
 		}
 		tools.KillJobs() // background shell jobs die with the agent
 	}()
-	ag = acp.NovoComFabrica(cfg, factory).ComLog(func(line string) {
+	ag = acp.Novo(cfg).ComLog(func(line string) {
 		os.Stderr.WriteString(line + "\n")
 	})
+	ag.NewSessionWith = func(c config.Config, setup acp.SessionSetup) (acp.Turno, string) {
+		turn, id := newACPSession(c, st, sessionDir(setup.CWD), &open, notices)
+		mcpClients.attach(turn, c, setup.MCPServers)
+		return turn, id
+	}
+	stopSignals := handleSignals(ag, st)
+	defer stopSignals()
 	// Sub-agent results go back to the client as a new turn of the parent
 	// (see internal/acp/subagent_notice.go): without this the children ran in
 	// -acp and their results were lost.
@@ -95,8 +108,12 @@ func serveACP(model string) {
 	// no store there is nothing to reopen, and the agent answers
 	// loadSession=false.
 	if st != nil {
-		ag.Carregar = func(c config.Config, id string) (acp.Turno, error) {
-			return loadACPSession(c, st, cwd, id, &open, notices)
+		ag.LoadSessionWith = func(c config.Config, id string, setup acp.SessionSetup) (acp.Turno, error) {
+			turn, err := loadACPSession(c, st, sessionDir(setup.CWD), id, &open, notices)
+			if err == nil {
+				mcpClients.attach(turn, c, setup.MCPServers)
+			}
+			return turn, err
 		}
 		// Sub-agents of the reopened session that died with the previous
 		// process (or whose result was never delivered) are reported to the

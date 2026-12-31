@@ -222,8 +222,8 @@ func TestCancelKeepsQueue(t *testing.T) {
 	waitFor(t, func() bool { return find(readLines(t, h.out), isResponse("11")) >= 0 })
 
 	ls := readLines(t, h.out)
-	if e := ls[find(ls, isResponse("10"))].Error; e == nil || e.Code != CodErroAgente {
-		t.Fatalf("cancelled turn should answer -32000, got %+v", e)
+	if r := ls[find(ls, isResponse("10"))]; r.Error != nil || stopReasonOf(r) != "cancelled" {
+		t.Fatalf("cancelled turn should answer stopReason cancelled, got %+v", r)
 	}
 	if ls[find(ls, isResponse("11"))].Error != nil {
 		t.Fatalf("queued prompt should have run after the cancel:\n%s", h.out.String())
@@ -231,7 +231,7 @@ func TestCancelKeepsQueue(t *testing.T) {
 }
 
 // With _meta.barroso/clearQueue the cancel also drops the queue; each dropped
-// prompt is answered with -32000.
+// prompt is answered as cancelled.
 func TestCancelWithClearQueueDropsQueue(t *testing.T) {
 	g := newGateTurn(t)
 	h, id := newQueueSession(t, g)
@@ -249,8 +249,8 @@ func TestCancelWithClearQueueDropsQueue(t *testing.T) {
 	g.noStart(t)
 	ls := readLines(t, h.out)
 	for _, id := range []string{"10", "11", "12"} {
-		if e := ls[find(ls, isResponse(id))].Error; e == nil || e.Code != CodErroAgente {
-			t.Fatalf("prompt %s should answer -32000, got %+v", id, e)
+		if r := ls[find(ls, isResponse(id))]; r.Error != nil || stopReasonOf(r) != "cancelled" {
+			t.Fatalf("prompt %s should answer stopReason cancelled, got %+v", id, r)
 		}
 	}
 	if got := g.got(); len(got) != 1 {
@@ -287,8 +287,8 @@ func TestCloseSessionDiscardsQueue(t *testing.T) {
 	g.noStart(t)
 	ls := readLines(t, h.out)
 	for _, rid := range []string{"10", "11", "12"} {
-		if e := ls[find(ls, isResponse(rid))].Error; e == nil || e.Code != CodErroAgente {
-			t.Fatalf("prompt %s should answer -32000, got %+v", rid, e)
+		if r := ls[find(ls, isResponse(rid))]; r.Error != nil || stopReasonOf(r) != "cancelled" {
+			t.Fatalf("prompt %s should answer stopReason cancelled, got %+v", rid, r)
 		}
 	}
 	h.prompt(t, 13, id, "depois")
