@@ -162,20 +162,14 @@ func isSynthetic(content string) bool {
 }
 
 // isNotice reports a finished-work notice (background jobs, sub-agents) that
-// arrived as a user message.
+// arrived as a user message. A notice with the user's request glued after it
+// is a request, not a notice.
 func isNotice(content string) bool {
+	if isHostNotice(content) {
+		return userWords(content) == ""
+	}
 	return strings.HasPrefix(content, "[shell] Background jobs finished") ||
-		strings.HasPrefix(content, "[subagents]") ||
-		strings.HasPrefix(content, stillRunningPrefix)
-}
-
-const stillRunningPrefix = "[shell] Background jobs still running"
-
-// StillRunningNotice is what a one-shot run (-p) sends when it has only
-// background jobs left to wait for.
-func StillRunningNotice(ids []string) string {
-	return stillRunningPrefix + ": " + strings.Join(ids, ", ") + ". This is a one-shot run: stop with shell_kill " +
-		"any that never ends by itself (a server, a watcher you no longer need). The process waits for the others and wakes you."
+		strings.HasPrefix(content, "[subagents]")
 }
 
 // compactHistory replaces everything before the CURRENT request (the last real
