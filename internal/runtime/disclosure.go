@@ -110,7 +110,8 @@ func (s *Session) disclose(list []tools.Spec) (direct, exec []tools.Spec, catalo
 	return direct, exec, *s.deferredCatalog
 }
 
-// deferredCatalog is one line per deferred tool: name — short description.
+// deferredCatalog is one line per deferred tool: name(params) — short
+// description. Without the names a model that skips tool_search invents them.
 func deferredCatalog(deferred []tools.Spec) string {
 	var sb strings.Builder
 	for _, sp := range deferred {
@@ -118,9 +119,36 @@ func deferredCatalog(deferred []tools.Spec) string {
 		if r := []rune(d); len(r) > catalogLineMax {
 			d = string(r[:catalogLineMax-1]) + "…"
 		}
-		fmt.Fprintf(&sb, "- %s — %s\n", sp.Name, d)
+		fmt.Fprintf(&sb, "- %s(%s) — %s\n", sp.Name, paramSignature(sp.Schema), d)
 	}
 	return sb.String()
+}
+
+// paramSignature writes a schema's parameters as "jid, limit?": required ones
+// first, optional ones marked with "?".
+func paramSignature(schema map[string]any) string {
+	required := map[string]bool{}
+	switch r := schema["required"].(type) {
+	case []string:
+		for _, k := range r {
+			required[k] = true
+		}
+	case []any:
+		for _, v := range r {
+			if k, ok := v.(string); ok {
+				required[k] = true
+			}
+		}
+	}
+	var first, rest []string
+	for _, k := range paramNames(schema) {
+		if required[k] {
+			first = append(first, k)
+		} else {
+			rest = append(rest, k+"?")
+		}
+	}
+	return strings.Join(append(first, rest...), ", ")
 }
 
 // paramNames lists a schema's property names.
