@@ -149,3 +149,13 @@ func (t *screen) openQueueDialog() {
 
 // Entregue is runtime.RendererSteer: a steer message reached the model.
 func (r *screenTurn) Entregue(text string) { r.t.markDelivered(text) }
+
+// holdQueue pauses the queued prompts after an interrupt: a steer the turn
+// never delivered must not be sent by itself.
+func (t *screen) holdQueue() {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if len(t.queued) > 0 {
+		t.queuePaused = true
+	}
+}

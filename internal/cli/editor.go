@@ -411,7 +411,14 @@ func (e *editor) DeleteWordBack() {
 		return
 	}
 	end := e.absCaret()
+	midLine := e.col > 0
+	row := e.row
 	e.WordLeft()
+	if midLine && e.row != row {
+		// The word starts the line: the line break before it stays.
+		e.row, e.col = row, 0
+		e.wantCol, e.hasWantCol = 0, true
+	}
 	if e.absCaret() >= end {
 		return // nothing to remove (the caret was already at a boundary)
 	}
@@ -499,8 +506,23 @@ func (e *editor) deleteRangeNoUndo(from, to int) {
 // AddToken inserts an atomic token at the caret. The visible placeholder is what
 // the box shows and what is deleted whole; body/path are what travels to the model.
 func (e *editor) AddToken(tk token) {
+	// Placeholders must be unique: with two equal labels, deleting one could
+	// send the model the text of the deleted paste.
+	base := strings.TrimSuffix(tk.text, "]")
+	for n := 2; e.hasTokenText(tk.text); n++ {
+		tk.text = base + " #" + itoa(n) + "]"
+	}
 	e.toks = append(e.toks, tk)
 	e.Insert(tk.text)
+}
+
+func (e *editor) hasTokenText(text string) bool {
+	for _, t := range e.toks {
+		if t.text == text {
+			return true
+		}
+	}
+	return false
 }
 
 // AllTokens returns the tokens whose placeholder is still in the buffer, in
