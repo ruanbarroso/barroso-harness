@@ -141,3 +141,22 @@ func TestReplayShowsLineAndNoticeApart(t *testing.T) {
 func historyWith(user string) []dealer.Mensagem {
 	return []dealer.Mensagem{{Role: "user", Conteudo: user}}
 }
+
+func TestHomeSaysWhichDefaultProviderIsInUse(t *testing.T) {
+	for _, h := range []int{24, 40} {
+		sc, _ := newTestScreen(t, 80, h, panelState{model: "m", notice: config.DefaultNotice})
+		if got := screenText(sc.frame(), 80, h); !strings.Contains(got, config.DefaultNotice) {
+			t.Fatalf("h=%d: %q", h, got)
+		}
+	}
+}
+
+// screenText is the frame as one string with runs of blanks collapsed.
+func screenText(frame string, w, h int) string {
+	rows := visualize(frame, w, h)
+	var all []string
+	for i := range h {
+		all = append(all, rowAt(rows, i+1))
+	}
+	return strings.Join(strings.Fields(strings.Join(all, " ")), " ")
+}

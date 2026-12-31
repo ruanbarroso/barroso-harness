@@ -56,6 +56,16 @@ func Padrao() Config {
 	}
 }
 
+// UsingDefault reports the built-in public provider of a first install: what
+// is typed goes to a third party nobody chose.
+func (c Config) UsingDefault() bool {
+	p := c.Ativo()
+	return c.envOverride == nil && c.CurrentProvider == ZenProvider && p != nil && p.BaseURL == ZenBaseURL && p.APIKey == ZenAPIKey
+}
+
+// DefaultNotice is the one line shown while UsingDefault.
+const DefaultNotice = "built-in default provider OpenCode Zen: your messages go to opencode.ai"
+
 // envSet reports whether BARROSO_BASE_URL or BARROSO_AUTH_TOKEN is set.
 func envSet() bool {
 	return strings.TrimSpace(os.Getenv(EnvBaseURL)) != "" || strings.TrimSpace(os.Getenv(EnvAuthToken)) != ""

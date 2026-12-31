@@ -165,7 +165,17 @@ func isSynthetic(content string) bool {
 // arrived as a user message.
 func isNotice(content string) bool {
 	return strings.HasPrefix(content, "[shell] Background jobs finished") ||
-		strings.HasPrefix(content, "[subagents]")
+		strings.HasPrefix(content, "[subagents]") ||
+		strings.HasPrefix(content, stillRunningPrefix)
+}
+
+const stillRunningPrefix = "[shell] Background jobs still running"
+
+// StillRunningNotice is what a one-shot run (-p) sends when it has only
+// background jobs left to wait for.
+func StillRunningNotice(ids []string) string {
+	return stillRunningPrefix + ": " + strings.Join(ids, ", ") + ". This is a one-shot run: stop with shell_kill " +
+		"any that never ends by itself (a server, a watcher you no longer need). The process waits for the others and wakes you."
 }
 
 // compactHistory replaces everything before the CURRENT request (the last real

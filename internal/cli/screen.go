@@ -116,6 +116,8 @@ type panelState struct {
 	window       int
 	mcps         []mcpEntry
 	branch       string
+	// notice is a line the home screen shows under the prompt.
+	notice string
 }
 
 // mcpEntry is one sidebar MCP row: the server name and whether its connection

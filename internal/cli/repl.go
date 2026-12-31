@@ -514,6 +514,10 @@ func repl(io IO, cfg *config.Config) {
 		autoInstalled.Store(v)
 	})
 	wired, wiringWarnings := wiring.Montar(processCtx, *cfg, sess, cwd)
+	// Said once here when scrolling; the full screen keeps it on its home.
+	if cfg.UsingDefault() && io.screen == nil {
+		warnFmt(io.ErrOut, config.DefaultNotice)
+	}
 	for _, notice := range wiringWarnings {
 		warnFmt(io.Out, notice)
 	}
@@ -564,8 +568,13 @@ func repl(io IO, cfg *config.Config) {
 			for _, c := range wired.MCP() {
 				mcps = append(mcps, mcpEntry{name: c.Fonte(), falha: c.Falhou()})
 			}
+			notice := ""
+			if cfg.UsingDefault() {
+				notice = config.DefaultNotice
+			}
 			io.screen.Estado(panelState{
-				title: currentTitle(db, sess), model: cfg.Model,
+				notice: notice,
+				title:  currentTitle(db, sess), model: cfg.Model,
 				provider: cfg.CurrentProvider, effort: cfg.Effort, cwd: shortCwd(cwd),
 				ctxTokens: lastContext, window: cfg.Janela, mcps: mcps, branch: gitBranch(cwd),
 			})

@@ -48,3 +48,27 @@ func TestSaveKeepsUnknownKeysAndSurvivesConcurrency(t *testing.T) {
 		t.Fatal(left)
 	}
 }
+
+func TestUsingDefaultProvider(t *testing.T) {
+	t.Setenv("BARROSO_HARNESS_HOME", t.TempDir())
+	t.Setenv(EnvBaseURL, "")
+	t.Setenv(EnvAuthToken, "")
+	c, _ := Load()
+	if !c.UsingDefault() {
+		t.Fatal("fresh install")
+	}
+	if err := c.Save(); err != nil {
+		t.Fatal(err)
+	}
+	if c, _ = Load(); !c.UsingDefault() {
+		t.Fatal("saved default is still the built-in one")
+	}
+	c.Providers[ZenProvider].APIKey = "mine"
+	if c.UsingDefault() {
+		t.Fatal("own key")
+	}
+	t.Setenv(EnvBaseURL, "http://127.0.0.1:1")
+	if c, _ = Load(); c.UsingDefault() {
+		t.Fatal("env provider")
+	}
+}
