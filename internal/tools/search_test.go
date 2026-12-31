@@ -108,7 +108,7 @@ func TestGrepContextAndNoMatch(t *testing.T) {
 		t.Fatalf("context lines missing:\n%s", out)
 	}
 	out, _ = call(t, execGrep, root, map[string]any{"pattern": "zzz_nothing"})
-	if out != "no matches" {
+	if out != "no matches\n[1 file(s) not searched: binary, unreadable or over 5 MiB]\n" {
 		t.Fatalf("got %q", out)
 	}
 	if _, err := call(t, execGrep, root, map[string]any{"pattern": "("}); err == nil {

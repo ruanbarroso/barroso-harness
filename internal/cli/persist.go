@@ -174,9 +174,7 @@ func firstErrLine(err error) string {
 		msg = msg[:i]
 	}
 	const ceiling = 120
-	if len(msg) > ceiling {
-		msg = msg[:ceiling] + "…"
-	}
+	msg = clipRunes(msg, ceiling)
 	return msg
 }
 
@@ -224,10 +222,16 @@ func defaultTitle(sess *runtime.Session) string {
 		}
 		t = strings.Join(strings.Fields(t), " ")
 		const ceiling = 60
-		if len(t) > ceiling {
-			t = t[:ceiling] + "…"
-		}
+		t = clipRunes(t, ceiling)
 		return t
 	}
 	return "untitled session"
+}
+
+// clipRunes cuts s at n characters, never inside one.
+func clipRunes(s string, n int) string {
+	if r := []rune(s); len(r) > n {
+		return string(r[:n]) + "…"
+	}
+	return s
 }

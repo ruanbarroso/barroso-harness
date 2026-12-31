@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -69,7 +70,11 @@ func truncate(s string, limit int) string {
 	if len(s) <= limit {
 		return s
 	}
-	return s[:limit] + fmt.Sprintf("\n\n[output truncated at %d bytes; read with smaller start/limit for the rest]", limit)
+	n := limit
+	for n > 0 && !utf8.RuneStart(s[n]) {
+		n--
+	}
+	return s[:n] + fmt.Sprintf("\n\n[output truncated at %d bytes; ask for a narrower range or filter to see the rest]", limit)
 }
 
 // truncateMiddle keeps the start and the END of a long command output: build
@@ -293,19 +298,42 @@ func specFileRead() Spec {
 			if first >= total {
 				return fmt.Sprintf("file has %d lines (offset=%d)", total, c.Offset), nil
 			}
+			// Whole lines only, so the header states exactly what was delivered.
 			var sb strings.Builder
-			fmt.Fprintf(&sb, "lines %d–%d of %d\n", first+1, end, total)
-			for i := first; i < end; i++ {
-				line := lines[i]
-				if len(line) > 512 {
-					line = line[:512] + "…"
+			var long []string
+			last := first
+			for ; last < end; last++ {
+				line, cut := lines[last], false
+				if len(line) > readLineMax {
+					n := readLineMax
+					for n > 0 && !utf8.RuneStart(line[n]) {
+						n--
+					}
+					line, cut = line[:n]+"…", true
 				}
-				fmt.Fprintf(&sb, "%d: %s\n", i+1, line)
+				entry := fmt.Sprintf("%d: %s\n", last+1, line)
+				if sb.Len()+len(entry) > outputCap-1024 {
+					break
+				}
+				if cut && len(long) < 20 {
+					long = append(long, strconv.Itoa(last+1))
+				}
+				sb.WriteString(entry)
 			}
-			return truncate(sb.String(), outputCap), nil
+			out := fmt.Sprintf("lines %d–%d of %d\n", first+1, last, total) + sb.String()
+			if len(long) > 0 {
+				out += fmt.Sprintf("[line(s) %s truncated to %d bytes; use shell to see them whole]\n", strings.Join(long, ", "), readLineMax)
+			}
+			if last < end {
+				out += fmt.Sprintf("[stopped at line %d to stay under %d KiB; continue with offset=%d]\n", last, outputCap>>10, last+1)
+			}
+			return out, nil
 		},
 	}
 }
+
+// readLineMax caps one line of a read result.
+const readLineMax = 512
 
 // maxImageBytes caps an image attached by read (providers reject large data URLs).
 const maxImageBytes = 10 << 20

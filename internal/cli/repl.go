@@ -13,6 +13,7 @@ import (
 	"os/signal"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -360,6 +361,7 @@ func selectModel(io IO, cfg *config.Config) error {
 		return fmt.Errorf("catalog has no usable chat models")
 	}
 	listModels(io.Out, ls, cfg.Model)
+	blanks := 0
 	for {
 		fmt.Fprint(io.Out, cyanf("select model > "))
 		line, err := io.Reader().ReadString('\n')
@@ -374,9 +376,13 @@ func selectModel(io IO, cfg *config.Config) error {
 			if cfg.Model != "" && inCatalog(cfg.Model, ls) {
 				return errUnchanged
 			}
-			fmt.Fprintln(io.Out, "pick an item (number or id) — no model, no turn.")
+			if blanks++; blanks > 1 {
+				return errCanceled
+			}
+			fmt.Fprintln(io.Out, "pick an item (number or id), or press enter again to cancel — no model, no turn.")
 			continue
 		}
+		blanks = 0
 		id := ""
 		if n, errAtoi := strconv.Atoi(v); errAtoi == nil && n >= 1 && n <= len(ls) {
 			id = ls[n-1].ID
@@ -426,19 +432,42 @@ func (io IO) turnContext(quitCh chan<- struct{}) (context.Context, context.Cance
 			}
 		}()
 	}
+	over := make(chan struct{})
 	go func() {
-		<-sigs
+		// Without this exit the handler stayed registered after the turn and
+		// swallowed the next SIGTERM.
+		defer signal.Stop(sigs)
+		var sig os.Signal
+		select {
+		case sig = <-sigs:
+		case <-over:
+			return
+		}
 		fmt.Fprintln(io.Out)
+		if sig == syscall.SIGTERM {
+			cancel()
+			close(quitCh)
+			return
+		}
 		warnFmt(io.Out, "canceling the turn — press again to exit")
 		cancel()
 		select {
 		case <-sigs:
 			close(quitCh)
-		case <-ctx.Done():
+		case <-over:
 		}
-		signal.Stop(sigs)
 	}()
-	return ctx, func() { cancel(); stopEsc() }
+	var once sync.Once
+	return ctx, func() {
+		once.Do(func() { signal.Stop(sigs); close(over) })
+		cancel()
+		stopEsc()
+	}
+}
+
+// withNotice appends a finished-work notice to the user's request.
+func withNotice(request, notice string) string {
+	return request + "\n---\n" + notice
 }
 
 func repl(io IO, cfg *config.Config) {
@@ -485,6 +514,10 @@ func repl(io IO, cfg *config.Config) {
 		autoInstalled.Store(v)
 	})
 	wired, wiringWarnings := wiring.Montar(processCtx, *cfg, sess, cwd)
+	// Said once here when scrolling; the full screen keeps it on its home.
+	if cfg.UsingDefault() && io.screen == nil {
+		warnFmt(io.ErrOut, config.DefaultNotice)
+	}
 	for _, notice := range wiringWarnings {
 		warnFmt(io.Out, notice)
 	}
@@ -535,8 +568,13 @@ func repl(io IO, cfg *config.Config) {
 			for _, c := range wired.MCP() {
 				mcps = append(mcps, mcpEntry{name: c.Fonte(), falha: c.Falhou()})
 			}
+			notice := ""
+			if cfg.UsingDefault() {
+				notice = config.DefaultNotice
+			}
 			io.screen.Estado(panelState{
-				title: currentTitle(db, sess), model: cfg.Model,
+				notice: notice,
+				title:  currentTitle(db, sess), model: cfg.Model,
 				provider: cfg.CurrentProvider, effort: cfg.Effort, cwd: shortCwd(cwd),
 				ctxTokens: lastContext, window: cfg.Janela, mcps: mcps, branch: gitBranch(cwd),
 			})
@@ -579,11 +617,10 @@ func repl(io IO, cfg *config.Config) {
 			subNotice = strings.Join(notices, "\n")
 			line = subNotice
 		}
-		parts := strings.SplitN(strings.TrimSpace(line), " ", 2)
-		fields := strings.Fields(parts[0])
+		fields := strings.Fields(line)
 		arg := ""
-		if len(parts) > 1 {
-			arg = strings.TrimSpace(parts[1])
+		if len(fields) > 0 {
+			arg = strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(line), fields[0]))
 		}
 		if len(fields) == 0 {
 			continue
@@ -729,7 +766,7 @@ func repl(io IO, cfg *config.Config) {
 				// The session keeps its own copy of the config and dealer:
 				// without this, the next turn still goes to the old model.
 				sess.Configure(*cfg)
-			} else if err := selectModel(io, cfg); err == errUnchanged {
+			} else if err := selectModel(io, cfg); err == errUnchanged || err == errCanceled {
 				okFmt(io.Out, "model unchanged: "+cfg.Model)
 				continue
 			} else if err != nil {
@@ -761,16 +798,6 @@ func repl(io IO, cfg *config.Config) {
 			statusbar(io.Out, cfg)
 		default:
 			request := strings.TrimSpace(line)
-			if subNotice == "" {
-				// A sub-agent result that finished while the user was typing
-				// goes along with the request (non-full-screen mode, or a
-				// notice not yet read).
-				if g := wired.Gerente(); g != nil {
-					if ts := g.Terminadas(); len(ts) > 0 {
-						request = subagent.AvisoTerminadas(ts, g.Ativas()) + "\n---\n" + request
-					}
-				}
-			}
 			if isSlashCommand(fields[0]) && subNotice == "" {
 				// /<skill-name> [args] runs the skill; any other / is an
 				// unknown command.
@@ -781,6 +808,17 @@ func repl(io IO, cfg *config.Config) {
 				}
 				okFmt(io.Out, "skill "+name)
 				request = expanded
+			}
+			if subNotice == "" {
+				// A sub-agent result that finished while the user was typing
+				// goes along with the request (non-full-screen mode, or a
+				// notice not yet read). It goes AFTER the line: the message
+				// stays the user's request, not a runtime notice.
+				if g := wired.Gerente(); g != nil {
+					if ts := g.Terminadas(); len(ts) > 0 {
+						request = withNotice(request, subagent.AvisoTerminadas(ts, g.Ativas()))
+					}
+				}
 			}
 			// model turn: Ctrl+C gives up the current round; a second
 			// signal (or /exit) ends the REPL.
@@ -816,6 +854,9 @@ func repl(io IO, cfg *config.Config) {
 				// " · interrupted" on the footer, a failure an "Error:" row.
 				// Steer messages the turn did not reach go back to the queue.
 				io.screen.requeue(sess.TakeInbox())
+				if errors.Is(errTurn, context.Canceled) {
+					io.screen.holdQueue()
+				}
 				if errTurn != nil && !tt.ended {
 					io.screen.TurnoFim(cfg.Model, time.Since(turnStart), errors.Is(errTurn, context.Canceled), errTurn)
 					errTurn = nil

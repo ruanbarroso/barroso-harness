@@ -14,6 +14,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 )
 
@@ -54,6 +55,16 @@ func Padrao() Config {
 		Home:            Dir(),
 	}
 }
+
+// UsingDefault reports the built-in public provider of a first install: what
+// is typed goes to a third party nobody chose.
+func (c Config) UsingDefault() bool {
+	p := c.Ativo()
+	return c.envOverride == nil && c.CurrentProvider == ZenProvider && p != nil && p.BaseURL == ZenBaseURL && p.APIKey == ZenAPIKey
+}
+
+// DefaultNotice is the one line shown while UsingDefault.
+const DefaultNotice = "built-in default provider OpenCode Zen: your messages go to opencode.ai"
 
 // envSet reports whether BARROSO_BASE_URL or BARROSO_AUTH_TOKEN is set.
 func envSet() bool {
@@ -594,14 +605,24 @@ func (c Config) Save() error {
 	if o := c.modelOverride; o != nil && c.Model == o.use {
 		c.Model, c.Janela, c.JanelaSource = o.model, o.janela, o.janelaSource
 	}
-	b, err := json.MarshalIndent(c, "", "  ")
+	final := filepath.Join(dir, "config.json")
+	b, err := marshalKeeping(c, final)
 	if err != nil {
 		return err
 	}
-	b = append(b, '\n')
-	final := filepath.Join(dir, "config.json")
-	tmp := final + ".tmp"
-	if err := os.WriteFile(tmp, b, 0o600); err != nil {
+	// A name of its own: concurrent bh processes sharing one temp file could
+	// publish it half written.
+	f, err := os.CreateTemp(dir, "config-*.tmp")
+	if err != nil {
+		return err
+	}
+	tmp := f.Name()
+	_, err = f.Write(b)
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
+	if err != nil {
+		_ = os.Remove(tmp)
 		return err
 	}
 	_ = os.Chmod(tmp, 0o600) // best-effort; Windows ignores POSIX bits
@@ -610,6 +631,51 @@ func (c Config) Save() error {
 		return err
 	}
 	return nil
+}
+
+// marshalKeeping renders c, carrying over the keys of the existing file that
+// this version does not know (top level and per provider), so saving does not
+// erase what another version or the user wrote.
+func marshalKeeping(c Config, path string) ([]byte, error) {
+	b, err := json.Marshal(c)
+	if err != nil {
+		return nil, err
+	}
+	var out, old map[string]json.RawMessage
+	if err := json.Unmarshal(b, &out); err != nil {
+		return nil, err
+	}
+	if prev, err := os.ReadFile(path); err == nil && json.Unmarshal(prev, &old) == nil {
+		// "base_url" at the root is the legacy shape, migrated on load.
+		keepUnknown(out, old, reflect.TypeOf(c), "base_url")
+		var np, op map[string]map[string]json.RawMessage
+		if json.Unmarshal(out["providers"], &np) == nil && json.Unmarshal(old["providers"], &op) == nil && len(np) > 0 {
+			for name, p := range np {
+				keepUnknown(p, op[name], reflect.TypeOf(Provider{}))
+			}
+			if out["providers"], err = json.Marshal(np); err != nil {
+				return nil, err
+			}
+		}
+	}
+	full, err := json.MarshalIndent(out, "", "  ")
+	return append(full, '\n'), err
+}
+
+func keepUnknown(dst, old map[string]json.RawMessage, t reflect.Type, drop ...string) {
+	known := map[string]bool{}
+	for _, d := range drop {
+		known[d] = true
+	}
+	for i := range t.NumField() {
+		name, _, _ := strings.Cut(t.Field(i).Tag.Get("json"), ",")
+		known[strings.ToLower(name)] = true
+	}
+	for k, v := range old {
+		if !known[strings.ToLower(k)] {
+			dst[k] = v
+		}
+	}
 }
 
 // Init creates the data layout NON-destructively: a 0700 directory, a sample

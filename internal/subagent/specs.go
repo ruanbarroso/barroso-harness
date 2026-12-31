@@ -6,8 +6,12 @@ package subagent
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -88,7 +92,6 @@ func spawnSpecDe(g *Gerente, prefix, dono string) tools.Spec {
 						"Use it to give only some sub-agents a different model. Overrides model for the entries it fills",
 				},
 			},
-			"required": []string{"prompts"},
 		},
 		Exec: func(ctx context.Context, _ string, raw json.RawMessage) (string, error) {
 			var c struct {
@@ -353,7 +356,7 @@ func resultSpec(g *Gerente, prefix string) tools.Spec {
 	return tools.Spec{
 		Name: prefix + "_result",
 		Description: "Returns the FINAL result of a sibling task. completed: the sub-agent's text " +
-			"(truncated at 16 KiB); failed: one line with the error; queued/running/cancelled: one line with the state.",
+			"(past 16 KiB, head and tail plus a file with the whole text); failed: one line with the error; queued/running/cancelled: one line with the state.",
 		Schema: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
@@ -396,12 +399,35 @@ func resultSpec(g *Gerente, prefix string) tools.Spec {
 	}
 }
 
-// truncate applies the cap with a marker at the end.
+// truncate applies the cap keeping the start and the END of the result, where
+// the conclusion is, and saves the whole text to a file the parent can read.
 func truncate(s string, limit int, id string) string {
 	if len(s) <= limit {
 		return s
 	}
-	return s[:limit] + fmt.Sprintf("\n\n[result of task %s truncated at %d bytes; ask for a more specific excerpt]", id, limit)
+	head, tail := limit/4, len(s)-(limit-limit/4)
+	for head > 0 && !utf8.RuneStart(s[head]) {
+		head--
+	}
+	for tail < len(s) && !utf8.RuneStart(s[tail]) {
+		tail++
+	}
+	where := "the full text could not be saved"
+	if path, err := saveResult(id, s); err == nil {
+		where = "full text in " + path + " — read it with read/grep"
+	}
+	return fmt.Sprintf("%s\n\n[result of task %s: %d bytes omitted from the middle; %s]\n\n%s", s[:head], id, tail-head, where, s[tail:])
+}
+
+// saveResult writes a long result under the temp dir, private to the user.
+func saveResult(id, text string) (string, error) {
+	dir := filepath.Join(os.TempDir(), "barroso-harness", "subagents")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return "", err
+	}
+	sum := sha256.Sum256([]byte(text))
+	path := filepath.Join(dir, id+"-"+hex.EncodeToString(sum[:8])+".txt")
+	return path, os.WriteFile(path, []byte(text), 0o600)
 }
 
 func orEmpty(s string) string {

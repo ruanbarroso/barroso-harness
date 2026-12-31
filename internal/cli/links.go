@@ -114,7 +114,8 @@ func (t *screen) linkAt(row, col int) string {
 // clipboard, and shows the "Copied to clipboard" notice.
 func (t *screen) copyText(text string) {
 	fmt.Fprint(t.out, osc52(text))
-	if clipboardWrite == nil || clipboardWrite(text) != nil {
-		t.toastf("success", "Copied to clipboard")
+	if clipboardWrite != nil {
+		_ = clipboardWrite(text) // OSC 52 above already offered it
 	}
+	t.toastf("success", "Copied to clipboard")
 }

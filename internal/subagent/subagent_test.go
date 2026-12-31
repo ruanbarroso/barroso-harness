@@ -481,7 +481,7 @@ func TestResultTruncatedAtCap(t *testing.T) {
 	if err != nil {
 		t.Fatalf("result failed: %v", err)
 	}
-	if len(out) <= TetoResultado || !strings.Contains(out, "truncated at") {
+	if len(out) <= TetoResultado || !strings.Contains(out, "omitted from the middle") {
 		t.Fatalf("result should come back truncated at the cap (got %d bytes)", len(out))
 	}
 }

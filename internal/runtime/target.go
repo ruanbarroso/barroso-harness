@@ -438,7 +438,7 @@ type summaryOutcome struct {
 func (s *Session) summarize(ctx context.Context, r Renderer, system string, working []dealer.Mensagem, schemas []map[string]any, tokens, alvo, cycle int) (summaryOutcome, error) {
 	var out summaryOutcome
 	req := append(append([]dealer.Mensagem(nil), working...), dealer.Mensagem{Role: "user", Conteudo: fmt.Sprintf(resumoContext, tokens, alvo)})
-	cli := s.dealer.ComConversa(s.sessionID).SemChamadas()
+	cli := s.dealer.ComConversa(s.conversaID()).SemChamadas()
 	if s.config.Janela > 0 {
 		cli = cli.ComTeto(max(1024, min(cli.MaxTokens(), s.config.Janela-tokens)))
 	}

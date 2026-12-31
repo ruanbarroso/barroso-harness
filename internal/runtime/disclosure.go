@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 
@@ -249,24 +250,91 @@ func toolSearchSpec(deferred []tools.Spec) tools.Spec {
 }
 
 // callArgs extracts tool_call's target and arguments; arguments may come as
-// an object or as a JSON string.
+// an object or as a JSON string. Weak models wrap the call in odd shapes,
+// which are undone here: tool_call naming tool_call, the arguments written
+// beside "name" instead of inside "arguments", and the wrapper repeated
+// inside "arguments".
 func callArgs(raw json.RawMessage) (string, json.RawMessage, error) {
-	var c struct {
-		Name      string          `json:"name"`
-		Arguments json.RawMessage `json:"arguments"`
-	}
+	var c map[string]json.RawMessage
 	if err := json.Unmarshal(raw, &c); err != nil {
 		return "", nil, fmt.Errorf("invalid input: %w", err)
 	}
-	args := c.Arguments
+	var name string
+	if n, ok := c["name"]; ok {
+		if err := json.Unmarshal(n, &name); err != nil {
+			return "", nil, fmt.Errorf("invalid input: \"name\" must be a string: %w", err)
+		}
+	}
+	name = strings.TrimSpace(name)
+	args, wrapped := c["arguments"]
+	if !wrapped {
+		delete(c, "name")
+		if len(c) > 0 {
+			args, _ = json.Marshal(c)
+		}
+	}
+	args = objectArgs(args)
+	var inner map[string]json.RawMessage
+	if json.Unmarshal(args, &inner) != nil {
+		return name, args, nil
+	}
+	var innerName string
+	_ = json.Unmarshal(inner["name"], &innerName)
+	switch {
+	case name == toolCallName && innerName != "":
+		return callArgs(args)
+	case innerName == name && onlyWrapperKeys(inner):
+		return name, objectArgs(inner["arguments"]), nil
+	}
+	return name, args, nil
+}
+
+// objectArgs turns arguments sent as a JSON string into the object itself and
+// absent arguments into {}.
+func objectArgs(args json.RawMessage) json.RawMessage {
 	var asString string
 	if json.Unmarshal(args, &asString) == nil {
 		args = json.RawMessage(asString)
 	}
-	if len(strings.TrimSpace(string(args))) == 0 || string(args) == "null" {
-		args = json.RawMessage("{}")
+	if t := strings.TrimSpace(string(args)); t == "" || t == "null" {
+		return json.RawMessage("{}")
 	}
-	return strings.TrimSpace(c.Name), args, nil
+	return args
+}
+
+// onlyWrapperKeys reports an object shaped like a tool_call wrapper: an
+// "arguments" key and nothing but "name" beside it.
+func onlyWrapperKeys(m map[string]json.RawMessage) bool {
+	if _, ok := m["arguments"]; !ok {
+		return false
+	}
+	for k := range m {
+		if k != "name" && k != "arguments" {
+			return false
+		}
+	}
+	return true
+}
+
+// unwrapDirect undoes a tool_call-style wrapper sent to a tool's own name:
+// read {"arguments": {...}} or read {"name": "read", "arguments": {...}}.
+// A tool that really has an "arguments" parameter is left alone.
+func unwrapDirect(name string, schema map[string]any, args json.RawMessage) json.RawMessage {
+	var m map[string]json.RawMessage
+	if json.Unmarshal(args, &m) != nil || !onlyWrapperKeys(m) {
+		return args
+	}
+	props := paramNames(schema)
+	if slices.Contains(props, "arguments") {
+		return args
+	}
+	if n, ok := m["name"]; ok {
+		var s string
+		if slices.Contains(props, "name") || json.Unmarshal(n, &s) != nil || s != name {
+			return args
+		}
+	}
+	return objectArgs(m["arguments"])
 }
 
 // missingRequired lists the schema's required fields absent from args.
@@ -317,6 +385,7 @@ func toolCallSpec(deferred []tools.Spec) tools.Spec {
 				if sp.Name != name {
 					continue
 				}
+				args = unwrapDirect(name, sp.Schema, args)
 				if miss := missingRequired(sp.Schema, args); len(miss) > 0 {
 					schema, _ := json.Marshal(sp.Schema)
 					// Models that send only {"name": X} (step-5-preview, Bruce

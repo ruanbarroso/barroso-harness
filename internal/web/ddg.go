@@ -64,7 +64,12 @@ func searchDDG(ctx context.Context, q string) ([]searxngResult, error) {
 	if len(b) > searchBodyCap {
 		return nil, fmt.Errorf("response exceeded %d bytes", searchBodyCap)
 	}
-	return parseDDG(string(b)), nil
+	results := parseDDG(string(b))
+	// A bot challenge comes as a 2xx page without results.
+	if len(results) == 0 && (resp.StatusCode == http.StatusAccepted || strings.Contains(string(b), "challenge-form") || strings.Contains(string(b), "anomaly-modal")) {
+		return nil, fmt.Errorf("DuckDuckGo answered with a bot challenge instead of results")
+	}
+	return results, nil
 }
 
 // parseDDG extracts (title, URL, snippet) from the lite page. Links and

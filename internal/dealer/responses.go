@@ -147,6 +147,13 @@ func (c *Cliente) corpoResponses(system string, msgs []Mensagem, tools []map[str
 	desduplicarIDsDeChamada(list) // before re-pairing, see corpoChat
 	list = reapararResultados(list)
 
+	for i := range list {
+		if list[i].Origin != "" && list[i].Origin != c.origin() {
+			list[i].ResponsesOutput = nil // another model cannot read it
+		}
+		list[i].ResponsesOutput = answeredOutput(list[i].ResponsesOutput, list)
+	}
+
 	// A raw Responses output already carries the function_call items. Track
 	// those IDs so the compatibility tool_call messages below do not duplicate
 	// them when replaying the same transcript.
@@ -229,6 +236,43 @@ func (c *Cliente) corpoResponses(system string, msgs []Mensagem, tools []map[str
 		req.Reasoning = &respReasoning{Effort: effort}
 	}
 	return json.Marshal(req)
+}
+
+// answeredOutput drops the raw function_call items that have no result (a
+// round cut at the output limit never ran them), with the reasoning items
+// that introduced them: the API rejects either one alone.
+func answeredOutput(items []json.RawMessage, list []oaiMsg) []json.RawMessage {
+	if len(items) == 0 {
+		return items
+	}
+	answered := map[string]bool{}
+	for _, m := range list {
+		if m.Role == "tool" {
+			answered[m.ToolCallID] = true
+		}
+	}
+	var out, reasoning []json.RawMessage
+	dropped := false
+	for _, raw := range items {
+		var item struct {
+			Type   string `json:"type"`
+			CallID string `json:"call_id"`
+		}
+		_ = json.Unmarshal(raw, &item)
+		switch {
+		case item.Type == "reasoning":
+			reasoning = append(reasoning, raw)
+		case item.Type == "function_call" && (item.CallID == "" || !answered[item.CallID]):
+			reasoning, dropped = nil, true
+		default:
+			out = append(append(out, reasoning...), raw)
+			reasoning = nil
+		}
+	}
+	if !dropped {
+		out = append(out, reasoning...)
+	}
+	return out
 }
 
 // ── response stream ──────────────────────────────────────────────────────

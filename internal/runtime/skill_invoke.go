@@ -2,6 +2,7 @@ package runtime
 
 import (
 	"strings"
+	"unicode"
 
 	"github.com/ruanbarroso/barroso-harness/internal/skills"
 )
@@ -29,7 +30,10 @@ func ExpandirSkill(cwd, line string) (prompt string, name string, ok bool) {
 	if !strings.HasPrefix(line, "/") {
 		return "", "", false
 	}
-	head, args, _ := strings.Cut(line[1:], " ")
+	head, args := line[1:], ""
+	if i := strings.IndexFunc(head, unicode.IsSpace); i >= 0 {
+		head, args = head[:i], head[i:]
+	}
 	head = strings.TrimSpace(head)
 	if head == "" {
 		return "", "", false

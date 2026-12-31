@@ -158,6 +158,14 @@ func (t *screen) drawHome(sb *strings.Builder) frame {
 	gap := max(1, f.boxWidth-f.barCol+1-visWidth(left)-visWidth(right))
 	fmt.Fprintf(sb, "\033[%d;%dH%s", f.footerRow, f.barCol-1,
 		withBg(strings.TrimPrefix(left, " ")+strings.Repeat(" ", gap)+right, bgScreen, f.boxWidth-f.barCol+2))
+	if t.state.notice != "" {
+		last := t.h - 2 // the MCP/version footer sits below
+		for i, l := range wrapWords(t.state.notice, f.paneCols) {
+			if row := f.footerRow + 2 + i; row <= last {
+				fmt.Fprintf(sb, "\033[%d;%dH%s%s", row, f.barCol, bgScreen, grayf(l))
+			}
+		}
+	}
 	t.drawHomeFooter(sb)
 	return f
 }
@@ -248,4 +256,17 @@ var homePlaceholders = []string{
 func homePlaceholder(idx int) string {
 	_ = idx
 	return "Ask anything…"
+}
+
+// wrapWords breaks plain text at spaces into lines of at most width runes.
+func wrapWords(s string, width int) []string {
+	var out []string
+	line := ""
+	for _, w := range strings.Fields(s) {
+		if line != "" && len([]rune(line))+1+len([]rune(w)) > width {
+			out, line = append(out, line), ""
+		}
+		line = strings.TrimPrefix(line+" "+w, " ")
+	}
+	return append(out, line)
 }

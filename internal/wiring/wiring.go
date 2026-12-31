@@ -92,17 +92,26 @@ func Montar(ctx context.Context, cfg config.Config, sess *runtime.Session, cwd s
 	// and publishes mcp_list/mcp_add/mcp_remove: the agent manages its own
 	// servers without hand-editing config.json.
 	mm := newMCPManager(ctx, sess)
+	// All at once: one hung server must not delay the others. They are
+	// attached in config order, so colliding names resolve the same way.
 	seen := map[string]bool{}
+	var dialed []chan *mcpState
 	for _, s := range cfg.MCPServidores {
 		name := strings.TrimSpace(s.Nome)
 		if name == "" || seen[name] {
 			continue
 		}
 		seen[name] = true
-		e := mm.connect(s)
+		ch := make(chan *mcpState, 1)
+		dialed = append(dialed, ch)
+		go func(s config.MCPServidor) { ch <- mm.dial(ctx, s) }(s)
+	}
+	for _, ch := range dialed {
+		e := <-ch
+		mm.attach(e)
 		mm.register(e)
 		if e.err != "" {
-			warnings = append(warnings, fmt.Sprintf("MCP server %q: %s", name, e.err))
+			warnings = append(warnings, fmt.Sprintf("MCP server %q: %s", strings.TrimSpace(e.cfg.Nome), e.err))
 		}
 	}
 	sess.Injetar(mm.specs()...)

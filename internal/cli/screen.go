@@ -116,6 +116,8 @@ type panelState struct {
 	window       int
 	mcps         []mcpEntry
 	branch       string
+	// notice is a line the home screen shows under the prompt.
+	notice string
 }
 
 // mcpEntry is one sidebar MCP row: the server name and whether its connection
@@ -465,6 +467,7 @@ func (t *screen) Ocupado(v bool) {
 		}
 		t.stopRunningTools()
 	} else if t.busyStop == nil {
+		t.custoUSD = 0 // a model without a price must not show the last one's
 		t.busyStop = make(chan struct{})
 		go t.animateSpin(t.busyStop)
 	}
@@ -934,6 +937,7 @@ func (t *screen) wrapped(width int) []string {
 			used++
 			e := t.itemEntry(it, width)
 			for _, r := range e.rows {
+				r = strings.ReplaceAll(r, "\t", "    ")
 				all, owner = append(all, r), append(owner, it.id)
 			}
 			continue
@@ -1798,12 +1802,21 @@ func runScreen(io IO) int {
 	defer term.Restore(fd, old)
 
 	t := newScreen(io.Out)
+	// A startup failure is written to the screen, which disappears with the
+	// alternate buffer: repeat it on the real stderr once that is gone.
+	errs := &tailWriter{}
+	code := 0
+	defer func() {
+		if code != 0 && io.ErrOut != nil {
+			_, _ = io.ErrOut.Write(errs.tail())
+		}
+	}()
 	defer t.shutdown()
 
 	pr, pw := ioPipe()
 	esc := screenWriter{t: t}
 	injected := make(chan string, 16)
-	sub := IO{In: pr, Out: esc, ErrOut: esc, screen: t, cancelCh: make(chan struct{}, 1),
+	sub := IO{In: pr, Out: esc, ErrOut: teeWriter{esc, errs}, screen: t, cancelCh: make(chan struct{}, 1),
 		inject: func(s string) {
 			select {
 			case injected <- s:
@@ -1896,6 +1909,7 @@ func runScreen(io IO) int {
 		select {
 		case c := <-exitCode:
 			_ = pw.Close()
+			code = c
 			return c
 		case p := <-pasted:
 			pasting = false
@@ -1951,7 +1965,8 @@ func runScreen(io IO) int {
 		case k, ok := <-keys:
 			if !ok {
 				_ = pw.Close()
-				return <-exitCode
+				code = <-exitCode
+				return code
 			}
 			t.mu.Lock()
 			busy, awaitingReply := t.busy, t.partial != ""
@@ -2086,7 +2101,7 @@ func runScreen(io IO) int {
 					// Empty Enter: while a turn runs it promotes the first queued
 					// prompt to a steer; after an interrupt it resumes the queue.
 					switch {
-					case busy && len(t.queued) > 0 && t.steerTo(t.queued[0].sent, t.queued[0].images):
+					case busy && len(t.queued) > 0 && !isCommandLine(t.queued[0].sent) && t.steerTo(t.queued[0].sent, t.queued[0].images):
 						t.queued = t.queued[1:]
 						t.drawLocked()
 					case t.queuePaused:
@@ -2109,11 +2124,19 @@ func runScreen(io IO) int {
 					// OpenCode's steer: the message joins the running turn at the
 					// next tool-round boundary instead of cancelling it.
 					remember(entry)
-					if !t.steerTo(sent, imgs) {
+					// A command is for the harness, not the model: /exit
+					// interrupts and leaves, the others wait for the turn.
+					cmd := isCommandLine(sent)
+					quit := cmd && isQuit(sent)
+					if !quit && (cmd || !t.steerTo(sent, imgs)) {
 						t.enqueue(queuedPrompt{entry: entry, sent: sent, images: imgs})
 					}
 					t.drawLocked()
 					t.mu.Unlock()
+					if quit {
+						cancelTurn()
+						output <- "/exit"
+					}
 					continue
 				}
 				if len(t.queued) > 0 {
@@ -2338,6 +2361,9 @@ func runScreen(io IO) int {
 					continue
 				}
 				if !busy {
+					if awaitingReply {
+						send("") // backs out of the question, like ctrl+c
+					}
 					continue
 				}
 				// Esc arms the interrupt; a second press within the window
@@ -2490,6 +2516,8 @@ func truncateVis(s string, n int) string {
 // wrapVis splits a colored line into chunks of n visible columns.
 func wrapVis(s string, n int) []string {
 	n = max(10, n)
+	// A raw tab moves the terminal cursor by an unknown amount.
+	s = strings.ReplaceAll(s, "\t", "    ")
 	if visWidth(s) <= n {
 		return []string{s}
 	}
@@ -2831,6 +2859,14 @@ func replayHistory(t *screen, h []dealer.Mensagem) {
 	for _, m := range h {
 		switch m.Role {
 		case "user":
+			// A notice that travelled with a typed line is drawn on its own.
+			notice := ""
+			for _, mark := range []string{"\n---\n[subagents]", "\n---\n[shell] Background jobs finished"} {
+				if i := strings.Index(m.Conteudo, mark); i >= 0 {
+					m.Conteudo, notice = m.Conteudo[:i], m.Conteudo[i+len("\n---\n"):]
+					break
+				}
+			}
 			switch {
 			case isWorkingState(m.Conteudo):
 				t.compactionRule()
@@ -2845,6 +2881,9 @@ func replayHistory(t *screen, h []dealer.Mensagem) {
 			default:
 				t.UsuarioCom(strings.TrimSpace(m.Conteudo), m.Images)
 			}
+			if notice != "" {
+				t.AvisoSubagentes(notice)
+			}
 		case "tool_call":
 			calls[m.ToolID] = m
 		case "tool_result":
@@ -2855,4 +2894,48 @@ func replayHistory(t *screen, h []dealer.Mensagem) {
 			}
 		}
 	}
+}
+
+// isCommandLine reports a prompt that is a slash command or skill.
+func isCommandLine(s string) bool {
+	f := strings.Fields(s)
+	return len(f) > 0 && isSlashCommand(f[0])
+}
+
+func isQuit(s string) bool {
+	f := strings.Fields(s)
+	return len(f) > 0 && (f[0] == "/exit" || f[0] == "/quit")
+}
+
+// tailWriter keeps the last bytes written to it.
+type tailWriter struct {
+	mu  sync.Mutex
+	buf []byte
+}
+
+func (w *tailWriter) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.buf = append(w.buf, p...)
+	if n := len(w.buf) - 4<<10; n > 0 {
+		w.buf = w.buf[n:]
+	}
+	return len(p), nil
+}
+
+func (w *tailWriter) tail() []byte {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return append([]byte(nil), w.buf...)
+}
+
+// teeWriter writes to the screen and keeps a copy.
+type teeWriter struct {
+	screen io.Writer
+	keep   *tailWriter
+}
+
+func (w teeWriter) Write(p []byte) (int, error) {
+	_, _ = w.keep.Write(p)
+	return w.screen.Write(p)
 }

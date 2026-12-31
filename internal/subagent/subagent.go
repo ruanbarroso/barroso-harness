@@ -305,21 +305,25 @@ type Gerente struct {
 
 	// spawnTurn is the ctx of the turn that already launched sub-agents: a
 	// turn launches only once (see spawnSpec).
-	spawnTurn map[string]context.Context // per owner
+	spawnTurn map[string]any // per owner
 }
 
-// firstSpawnOfTurn reports whether this turn (identified by the tool's ctx)
+// firstSpawnOfTurn reports whether this turn (identified by runtime.Turn, else the tool's ctx)
 // has not launched sub-agents yet, and marks it as having launched.
 func (g *Gerente) firstSpawnOfTurn(dono string, ctx context.Context) bool {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	if ctx != nil && g.spawnTurn[dono] == ctx {
+	var turn any = ctx
+	if t := runtime.Turn(ctx); t != nil {
+		turn = t
+	}
+	if turn != nil && g.spawnTurn[dono] == turn {
 		return false
 	}
 	if g.spawnTurn == nil {
-		g.spawnTurn = map[string]context.Context{}
+		g.spawnTurn = map[string]any{}
 	}
-	g.spawnTurn[dono] = ctx
+	g.spawnTurn[dono] = turn
 	return true
 }
 

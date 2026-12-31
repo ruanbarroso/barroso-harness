@@ -32,7 +32,7 @@ const (
 	clientName    = "barroso-harness"
 	clientVersion = "1.0"
 
-	maxStdioLine       = 1 << 20           // 1 MiB per JSON line in the stdio scanner
+	maxStdioLine       = 64 << 20          // per JSON line on stdio (screenshots arrive as one)
 	maxHTTPBody        = jsonrpc.MaxBody   // cap on the HTTP response body
 	defaultCallTimeout = 120 * time.Second // default cap for each JSON-RPC call
 	killGracePeriod    = 5 * time.Second   // wait after closing stdin before Kill
@@ -209,7 +209,17 @@ type Cliente struct {
 
 	nextID    atomic.Int64 // atomic.Int64 is 8-byte aligned on 386 too (iSH)
 	timeout   time.Duration
-	closeOnce sync.Once
+	doneOnce  sync.Once     // closes done
+	closeOnce sync.Once     // releases the pipes and the process
+	reaped    chan struct{} // closed once the subprocess was waited for
+
+	life   context.Context // bounds the subprocess, and its restarts
+	lost   atomic.Bool     // the server went away on its own
+	closed atomic.Bool     // Fecha was called
+
+	// next is the connection that replaced this one after the server died.
+	nextMu sync.Mutex
+	next   *Cliente
 
 	// toolsChanged is set when the server sends tools/list_changed.
 	toolsChanged atomic.Bool
@@ -219,7 +229,46 @@ type Cliente struct {
 // decision) and by the reader when the subprocess stdout ends (server
 // decision). Closing twice would panic, hence the Once.
 func (c *Cliente) shutdown() {
-	c.closeOnce.Do(func() { close(c.done) })
+	c.doneOnce.Do(func() { close(c.done) })
+}
+
+// current is the connection in use: c itself or its latest replacement.
+func (c *Cliente) current() *Cliente {
+	c.nextMu.Lock()
+	defer c.nextMu.Unlock()
+	if c.next != nil {
+		return c.next
+	}
+	return c
+}
+
+// revive returns a working connection, restarting a stdio server that died.
+// The call that was running when it died is not repeated (it may have had
+// effects); this is for the ones that come after.
+func (c *Cliente) revive(ctx context.Context) (*Cliente, error) {
+	c.nextMu.Lock()
+	defer c.nextMu.Unlock()
+	cur := c
+	if c.next != nil {
+		cur = c.next
+	}
+	if c.closed.Load() || !cur.lost.Load() {
+		return cur, nil
+	}
+	n, err := Novo(c.serv)
+	if err != nil {
+		return nil, err
+	}
+	sctx, cancel := context.WithCancel(c.life)
+	stop := context.AfterFunc(ctx, cancel) // Esc aborts a hanging restart
+	err = n.Abre(sctx)
+	stop()
+	if err != nil {
+		cancel()
+		return nil, fmt.Errorf("mcp: server %q died and did not restart: %w (fix it and use mcp_edit with reconnect true)", c.source, err)
+	}
+	c.next = n
+	return n, nil
 }
 
 // Novo validates the configuration and returns a client NOT YET connected.
@@ -240,6 +289,7 @@ func Novo(s Servidor) (*Cliente, error) {
 		outbox:    make(chan []byte, 32),
 		router:    newRespRouter(),
 		done:      make(chan struct{}),
+		reaped:    make(chan struct{}),
 		writeErr:  make(chan error, 1),
 		timeout:   s.timeoutDuration(),
 	}, nil
@@ -250,12 +300,12 @@ func (c *Cliente) Fonte() string { return c.source }
 
 // ToolsChanged reports (and clears) whether the server announced that its
 // tool list changed since the last call.
-func (c *Cliente) ToolsChanged() bool { return c.toolsChanged.Swap(false) }
+func (c *Cliente) ToolsChanged() bool { return c.current().toolsChanged.Swap(false) }
 
 // Falhou reports whether the connection broke after opening (the stdio
 // reader saw the subprocess end or a read error). The UI shows such a server
 // with the error dot instead of "Connected".
-func (c *Cliente) Falhou() bool { return c.currentReadErr() != nil }
+func (c *Cliente) Falhou() bool { return !c.closed.Load() && c.current().lost.Load() }
 
 // Transporto returns the canonical transport form: "stdio" or "http".
 func (c *Cliente) Transporto() string { return c.transport }
@@ -330,6 +380,7 @@ func (c *Cliente) openStdio(ctx context.Context) error {
 	}
 	c.cmd = cmd
 	c.stdin = stdin
+	c.life = context.WithoutCancel(ctx)
 
 	// stderr is drained and discarded: MCP servers use the error stream as a
 	// debug log and, if nobody read it, the pipe would fill up and block the
@@ -347,19 +398,16 @@ func (c *Cliente) openStdio(ctx context.Context) error {
 	return nil
 }
 
-// readLoopStdio reads one JSON message per line. Buffer up to 1 MiB — MCP
-// stdio is newline-delimited JSON-RPC (LSP's Content-Length framing is NOT
-// part of this protocol).
-//
-// Notifications between responses are dropped HERE: the client correlates by
-// id, and notifications have no id — keeping them would only fill the channel
-// and confuse the waiter. (The client does not and need not subscribe to MCP
-// notifications.)
+// readLoopStdio reads one JSON message per line — MCP stdio is
+// newline-delimited JSON-RPC (LSP's Content-Length framing is NOT part of this
+// protocol). Notifications are dropped here: the client correlates by id.
 func (c *Cliente) readLoopStdio(r io.Reader) {
-	sc := bufio.NewScanner(r)
-	sc.Buffer(make([]byte, 0, 64<<10), maxStdioLine)
-	for sc.Scan() {
-		line := bytes.TrimSpace(sc.Bytes())
+	br := bufio.NewReaderSize(r, 64<<10)
+	var readErr error
+	for readErr == nil {
+		var line []byte
+		line, readErr = readLine(br)
+		line = bytes.TrimSpace(line)
 		if len(line) == 0 {
 			continue
 		}
@@ -375,14 +423,57 @@ func (c *Cliente) readLoopStdio(r io.Reader) {
 			}
 			continue // other notifications: no id to correlate
 		}
+		if m.Method != "" {
+			// A request FROM the server: its ids are its own and may equal
+			// ours, so it is never a response.
+			c.answer(m)
+			continue
+		}
 		// Route by id: the message goes straight to its owner, without a
 		// shared channel (other concurrent calls never pick it up).
 		c.router.deliver(idKey(m.ID), m)
 	}
-	// stdout EOF (or a line over the buffer): the server is gone. Record the
-	// failure and signal the end to pending waiters.
-	c.setReadErr(sc.Err())
+	// stdout ended: the server is gone. Record the failure, signal the end to
+	// pending waiters and collect the process.
+	if !errors.Is(readErr, io.EOF) {
+		c.setReadErr(readErr)
+	}
+	c.lost.Store(true)
 	c.shutdown()
+	go c.release()
+}
+
+// readLine returns the next line, refusing one past maxStdioLine.
+func readLine(br *bufio.Reader) ([]byte, error) {
+	var line []byte
+	for {
+		chunk, err := br.ReadSlice('\n')
+		line = append(line, chunk...)
+		if len(line) > maxStdioLine {
+			return nil, fmt.Errorf("a message exceeded %d bytes", maxStdioLine)
+		}
+		if !errors.Is(err, bufio.ErrBufferFull) {
+			return line, err
+		}
+	}
+}
+
+// answer replies to a server request: ping is the only one this client serves.
+func (c *Cliente) answer(m message) {
+	reply := map[string]any{"jsonrpc": "2.0", "id": m.ID}
+	if m.Method == "ping" {
+		reply["result"] = map[string]any{}
+	} else {
+		reply["error"] = map[string]any{"code": -32601, "message": "method not found"}
+	}
+	b, err := json.Marshal(reply)
+	if err != nil {
+		return
+	}
+	select {
+	case c.outbox <- b:
+	default: // a full queue must not stall the reader
+	}
 }
 
 // writeLoop is the ONLY stdin writer: it takes the already-serialized body
@@ -446,7 +537,8 @@ func serverWorkDir() string {
 
 // ── http ─────────────────────────────────────────────────────────────────
 
-func (c *Cliente) openHTTP(_ context.Context) error {
+func (c *Cliente) openHTTP(ctx context.Context) error {
+	c.life = context.WithoutCancel(ctx)
 	c.httpT = &jsonrpc.HTTP{
 		URL:       strings.TrimSpace(c.serv.URL),
 		Headers:   c.serv.Headers,
@@ -455,7 +547,7 @@ func (c *Cliente) openHTTP(_ context.Context) error {
 		Timeout:   c.timeout,
 		MaxBody:   maxHTTPBody,
 	}
-	return c.handshake(context.Background())
+	return c.handshake(ctx)
 }
 
 // ── handshake ────────────────────────────────────────────────────────────
@@ -516,6 +608,10 @@ func (c *Cliente) send(ctx context.Context, r request) (message, error) {
 // response.
 func (c *Cliente) requestStdio(ctx context.Context, r request) (message, error) {
 	wait := c.deadline(ctx)
+	// Registered before the request leaves: a fast server must find the waiter.
+	key := idKey(jsonBytes(r.ID))
+	mine := c.router.register(key)
+	defer c.router.forget(key)
 	select {
 	case c.outbox <- r.Body:
 	case <-time.After(wait):
@@ -523,13 +619,8 @@ func (c *Cliente) requestStdio(ctx context.Context, r request) (message, error) 
 	case <-ctx.Done():
 		return message{}, ctx.Err()
 	case <-c.done:
-		return message{}, fmt.Errorf("mcp: server %q: connection closed while sending %s", c.source, r.Method)
+		return message{}, c.connectionError(r.Method)
 	}
-
-	rawID := jsonBytes(r.ID)
-	key := idKey(rawID)
-	mine := c.router.register(key)
-	defer c.router.forget(key)
 
 	timer := time.NewTimer(wait)
 	defer timer.Stop()
@@ -549,7 +640,15 @@ func (c *Cliente) requestStdio(ctx context.Context, r request) (message, error) 
 		case <-ctx.Done():
 			return message{}, ctx.Err()
 		case <-c.done:
-			return message{}, c.connectionError(r.Method)
+			select {
+			case m := <-mine: // answered just before the server exited
+				if m.Error != nil {
+					return message{}, m.Error
+				}
+				return m, nil
+			default:
+				return message{}, c.connectionError(r.Method)
+			}
 		}
 	}
 }
@@ -557,15 +656,14 @@ func (c *Cliente) requestStdio(ctx context.Context, r request) (message, error) 
 // connectionError explains the end of the connection: plain EOF, IO error or
 // local shutdown via Fecha.
 func (c *Cliente) connectionError(method string) error {
-	select {
-	case <-c.done:
-	default:
+	if !c.lost.Load() {
 		return fmt.Errorf("mcp: server %q: client closed before %s", c.source, method)
 	}
+	cause := "server closed the connection"
 	if err := c.currentReadErr(); err != nil {
-		return fmt.Errorf("mcp: server %q: read: %w", c.source, err)
+		cause = "read: " + err.Error()
 	}
-	return fmt.Errorf("mcp: server %q: server closed the connection during %s", c.source, method)
+	return fmt.Errorf("mcp: server %q: %s during %s; the next call restarts it (or use mcp_edit with reconnect true)", c.source, cause, method)
 }
 
 // requestHTTP performs the POST. A 404 on a call carrying a session id means
@@ -638,10 +736,11 @@ func (c *Cliente) deadline(ctx context.Context) time.Duration {
 // server tool becomes a tools.Spec whose Exec calls Chamar with the raw name.
 // A server with no tools returns an empty list — not an error.
 func (c *Cliente) Ferramentas(ctx context.Context) ([]tools.Spec, error) {
-	if err := c.handshake(ctx); err != nil {
+	cur := c.current()
+	if err := cur.handshake(ctx); err != nil {
 		return nil, err
 	}
-	res, err := c.send(ctx, newRequest(c.nextRequestID(), "tools/list", nil))
+	res, err := cur.send(ctx, newRequest(cur.nextRequestID(), "tools/list", nil))
 	if err != nil {
 		return nil, fmt.Errorf("mcp: server %q: tools/list: %w", c.source, err)
 	}
@@ -707,17 +806,24 @@ func freeObjectSchema() map[string]any {
 // Chamar runs tools/call. argsJSON is the arguments JSON; empty or "null"
 // become {}. A server isError becomes a Go error carrying its message.
 func (c *Cliente) Chamar(ctx context.Context, name, argsJSON string) (string, error) {
-	if err := c.handshake(ctx); err != nil {
+	cur, err := c.revive(ctx)
+	if err != nil {
+		return "", err
+	}
+	if err := cur.handshake(ctx); err != nil {
 		return "", err
 	}
 	args := map[string]any{}
 	clean := strings.TrimSpace(argsJSON)
 	if clean != "" && clean != "null" {
-		if err := json.Unmarshal([]byte(clean), &args); err != nil {
+		// UseNumber: a float64 would corrupt large integer ids.
+		dec := json.NewDecoder(strings.NewReader(clean))
+		dec.UseNumber()
+		if err := dec.Decode(&args); err != nil {
 			return "", fmt.Errorf("mcp: invalid arguments for %q: %w", name, err)
 		}
 	}
-	res, err := c.send(ctx, newRequest(c.nextRequestID(), "tools/call", paramsToolsCall{Name: name, Arguments: args}))
+	res, err := cur.send(ctx, newRequest(cur.nextRequestID(), "tools/call", paramsToolsCall{Name: name, Arguments: args}))
 	if err != nil {
 		return "", fmt.Errorf("mcp: server %q: tools/call %s: %w", c.source, name, err)
 	}
@@ -730,7 +836,7 @@ func (c *Cliente) Chamar(ctx context.Context, name, argsJSON string) (string, er
 		if text == "" {
 			text = "(server reported an error without content)"
 		}
-		return text, fmt.Errorf("MCP server %q reported an error in %s: %s", c.source, name, oneLine(text))
+		return text, fmt.Errorf("MCP server %q reported an error in %s: %s", c.source, name, text)
 	}
 	return text, nil
 }
@@ -783,9 +889,23 @@ func orDefault(v, fb string) string {
 // up instead of blocking; the outbox channel is never closed, so the single
 // writer never writes to a closed pipe.
 func (c *Cliente) Fecha() error {
-	c.closeOnce.Do(func() {
-		close(c.done) // whoever waits for a response wakes up here
+	c.closed.Store(true)
+	c.nextMu.Lock()
+	next := c.next
+	c.nextMu.Unlock()
+	if next != nil {
+		_ = next.Fecha()
+	}
+	c.shutdown() // whoever waits for a response wakes up here
+	c.release()
+	return nil
+}
 
+// release closes the transport and waits for the subprocess, once. It also
+// runs when the server dies by itself, so no zombie or open stdin is left.
+func (c *Cliente) release() {
+	c.closeOnce.Do(func() {
+		defer close(c.reaped)
 		// HTTP first: the session lives on the server and outlives the process,
 		// so it is the half that MUST be ended explicitly. Best-effort — a
 		// gateway that ignores DELETE expires sessions on its own.
@@ -815,5 +935,4 @@ func (c *Cliente) Fecha() error {
 			<-waited
 		}
 	})
-	return nil
 }

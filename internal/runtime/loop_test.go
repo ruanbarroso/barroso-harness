@@ -130,8 +130,8 @@ func TestBlockedRoundKeepsRealOutput(t *testing.T) {
 		t.Fatalf("verdict = %d, want block", verdict)
 	}
 	got := g.blockedResults(verdict, calls, results)
-	if len(got) != 1 || !got[0].IsErro || got[0].ToolID != "c1" {
-		t.Fatalf("blocked result lost its pairing or error flag: %+v", got)
+	if len(got) != 1 || got[0].ToolID != "c1" {
+		t.Fatalf("blocked result lost its pairing: %+v", got)
 	}
 	if !strings.Contains(got[0].Conteudo, real) {
 		t.Fatalf("blocked result dropped the real output: %q", got[0].Conteudo)

@@ -18,7 +18,7 @@ func encodeLine(s string) string { return strings.ReplaceAll(s, "\n", lineBreakM
 func decodeLine(s string) string { return strings.ReplaceAll(s, lineBreakMark, "\n") }
 
 // tokenRe matches every attachment placeholder the box paints as a chip.
-var tokenRe = regexp.MustCompile(`\[Image \d+\]|\[File \d+\]|\[Pasted ~\d+ lines?\]`)
+var tokenRe = regexp.MustCompile(`\[Image \d+\]|\[File \d+\]|\[Pasted ~\d+ lines?(?: #\d+)?\]`)
 
 // editor returns the prompt buffer, creating it on first use (tests build the
 // screen as a bare literal).

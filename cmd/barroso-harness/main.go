@@ -10,6 +10,8 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
+	"time"
 
 	"github.com/ruanbarroso/barroso-harness/internal/cli"
 	"github.com/ruanbarroso/barroso-harness/internal/config"
@@ -61,9 +63,16 @@ func main() {
 		fmt.Println("data directory created at", config.Dir())
 		return
 	}
-	if flag.NArg() > 0 && *prompt == "" {
+	if strayArgs(flag.NArg()) {
 		fmt.Fprintln(os.Stderr, "usage: bh [-p \"prompt\"] [-model id] [-acp] [-init] [-version] [-stats N [session...]]")
 		os.Exit(2)
+	}
+	// stderr only: in ACP stdout carries the protocol. The interactive screen
+	// says it itself.
+	if *acpFlag || *prompt != "" {
+		if cfg, err := config.Load(); err == nil && cfg.UsingDefault() {
+			fmt.Fprintln(os.Stderr, "bh: "+config.DefaultNotice)
+		}
 	}
 	if *acpFlag {
 		serveACP(*modelFlag)
@@ -93,6 +102,10 @@ func main() {
 		fmt.Fprintf(os.Stderr, "session: %s\n", sessionID)
 	}
 }
+
+// strayArgs reports words left over after the flags: `bh -p hello world`
+// would otherwise run with "hello" and silently drop the rest.
+func strayArgs(n int) bool { return n > 0 }
 
 // isTerminal reports whether the writer is a real terminal (x/term). Buffers,
 // pipes and redirections are not — and the `session:` line is for humans.
@@ -163,34 +176,59 @@ func runWithWiring(out io.Writer, cfg config.Config, cwd, prompt string, st *sto
 	if err := sess.Send(context.Background(), rend, cwd, prompt); err != nil {
 		return err
 	}
-	// -p has no user to wake the REPL: while a sub-agent is running, the
-	// process waits, and each batch that finishes becomes another turn with
-	// the results — otherwise the process would exit, killing the sub-agents.
-	m := set.Gerente()
+	// -p has no user to wake the REPL: while a sub-agent or a background job
+	// is running, the process waits, and each batch that finishes becomes
+	// another turn with the results — otherwise exiting would kill them.
+	m, js := set.Gerente(), set.Jobs()
 	if m == nil {
 		return nil
 	}
 	done := make(chan struct{}, 1)
-	m.AoTerminar(func() {
+	wake := func() {
 		select {
 		case done <- struct{}{}:
 		default:
 		}
-	})
+	}
+	m.AoTerminar(wake)
+	js.AoTerminar(wake)
+	asked, settled := false, false
 	for {
+		var notices []string
 		if fs := m.Terminadas(); len(fs) > 0 {
-			// A dedicated ctx per turn: the one-trigger-per-turn limit compares
-			// the ctx, and context.Background() would be the same for all.
-			turn, end := context.WithCancel(context.Background())
-			err := sess.Send(turn, rend, cwd, subagent.AvisoTerminadas(fs, m.Ativas()))
-			end()
-			if err != nil {
+			notices = append(notices, subagent.AvisoTerminadas(fs, m.Ativas()))
+		}
+		if fs := js.Terminadas(); len(fs) > 0 {
+			notices = append(notices, tools.AvisoJobs(fs, js.Ativas()))
+		}
+		// Only jobs left: a server never ends by itself, so the model is
+		// asked once to stop what should not be waited for.
+		if len(notices) == 0 && m.Ativas() == 0 && !asked {
+			if running := js.Visao(); len(running) > 0 {
+				asked = true
+				ids := make([]string, len(running))
+				for i, j := range running {
+					ids[i] = j.ID
+				}
+				fmt.Fprintln(os.Stderr, "waiting for background job(s):", strings.Join(ids, ", "))
+				notices = append(notices, runtime.StillRunningNotice(ids))
+			}
+		}
+		if len(notices) > 0 {
+			settled = false
+			if err := sess.Send(context.Background(), rend, cwd, strings.Join(notices, "\n")); err != nil {
 				return err
 			}
 			continue
 		}
-		if m.Ativas() == 0 {
-			return nil
+		if m.Ativas() == 0 && js.Ativas() == 0 {
+			if settled {
+				return nil
+			}
+			// A job that just ended may not be listed as finished yet.
+			settled = true
+			time.Sleep(100 * time.Millisecond)
+			continue
 		}
 		<-done
 	}

@@ -46,6 +46,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	// Pure-Go driver (no CGO): registers the "sqlite" name in database/sql.
 	_ "modernc.org/sqlite"
@@ -1055,7 +1056,7 @@ func (s *Store) PrimeiraFala(id string) string {
 		    AND payload_json NOT LIKE '%[working state%'
 		    AND payload_json NOT LIKE '%[output limit]%'
 		    AND payload_json NOT LIKE '%[tool call as text]%'
-		    AND payload_json NOT LIKE '%[subagents]%' AND payload_json NOT LIKE '%[shell] Background jobs finished%'
+		    AND payload_json NOT LIKE '%"content":"[subagents]%' AND payload_json NOT LIKE '%"content":"[shell] Background jobs finished%'
 		  ORDER BY seq LIMIT 1`, id).Scan(&body)
 	if err != nil {
 		return ""
@@ -1345,6 +1346,12 @@ func (s *Store) Buscar(sessionID, query string, limit int) ([]Hit, error) {
 		if err != nil {
 			continue // a corrupt/unreadable payload must not stop the search
 		}
+		// A large output lives in a blob and only its preview is in the event.
+		if strings.Contains(e.Payload, `"blob"`) {
+			if full, err := s.Rehydrate(e.Payload); err == nil && full != e.Payload {
+				fields = append(fields, full)
+			}
+		}
 		for _, f := range fields {
 			i := strings.Index(strings.ToLower(f), needle)
 			if i < 0 {
@@ -1374,7 +1381,7 @@ func textFields(payloadJSON string) ([]string, error) {
 		return nil, err
 	}
 	var out []string
-	for _, k := range []string{"role", "content", "tool_name", "title", "text", "preview"} {
+	for _, k := range []string{"role", "content", "tool_name", "tool_args", "title", "text", "preview"} {
 		if s, ok := p[k].(string); ok && s != "" {
 			out = append(out, s)
 		}
@@ -1393,6 +1400,12 @@ func window(s string, start, needleLen int) string {
 	to := start + needleLen + margin
 	if to > len(s) {
 		to = len(s)
+	}
+	for from > 0 && !utf8.RuneStart(s[from]) {
+		from--
+	}
+	for to < len(s) && !utf8.RuneStart(s[to]) {
+		to++
 	}
 	snippet := s[from:to]
 	if from > 0 {
