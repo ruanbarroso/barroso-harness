@@ -32,7 +32,7 @@ func TestProgressiveDisclosure(t *testing.T) {
 	if !hasTool(direct, toolSearchName) || !hasTool(direct, toolCallName) || !hasTool(exec, "browser_click") {
 		t.Fatal("tool_search/tool_call must be direct and deferred tools executable")
 	}
-	if !strings.Contains(catalog, "browser_click — Click") {
+	if !strings.Contains(catalog, "browser_click(ref) — Click") {
 		t.Fatalf("catalog:\n%s", catalog)
 	}
 	var search, call tools.Spec

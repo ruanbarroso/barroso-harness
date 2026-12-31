@@ -35,6 +35,7 @@ type JobSet struct {
 	mu       sync.Mutex
 	pending  []*job
 	onFinish func()
+	journal  func() Journal
 }
 
 // NewJobSet creates an empty set.
@@ -50,6 +51,18 @@ func (s *JobSet) AoTerminar(fn func()) {
 	s.mu.Lock()
 	s.onFinish = fn
 	s.mu.Unlock()
+}
+
+// Acorda reports whether the end of a background job wakes the model: there is
+// a set and a host registered to start a turn. False in -p mode, in sub-agents
+// and in the line REPL.
+func (s *JobSet) Acorda() bool {
+	if s == nil {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.onFinish != nil
 }
 
 func (s *JobSet) add(j *job) {
@@ -110,8 +123,9 @@ func (s *JobSet) Terminadas() []JobFim {
 		if end.IsZero() {
 			end = time.Now()
 		}
+		j.journalEnd() // the model is being told now
 		out = append(out, JobFim{
-			ID: j.id, Command: j.command, Exit: j.code(), Note: j.note,
+			ID: j.id, Command: j.command, Exit: j.code(), Note: j.why(),
 			Dur: end.Sub(j.start).Round(time.Second), Output: o,
 		})
 	}
@@ -221,6 +235,7 @@ func (j *job) markBackground() {
 	if j.set == nil {
 		return
 	}
+	j.journalStart() // before bg: no notice may precede the start record
 	j.mu.Lock()
 	j.bg = true
 	j.mu.Unlock()
@@ -257,4 +272,12 @@ func (j *job) consume() {
 	j.consumed = true
 	j.mu.Unlock()
 	j.set.remove(j)
+	j.journalEnd()
+}
+
+// silence drops the notice of a job the harness itself is about to kill.
+func (j *job) silence() {
+	j.mu.Lock()
+	j.consumed = true
+	j.mu.Unlock()
 }

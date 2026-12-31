@@ -63,39 +63,51 @@ func TestShellOutputClampsWaitToCap(t *testing.T) {
 	}
 }
 
-// The status of a running job must steer the agent away from parking the turn:
-// do other work, read the output file, and wait only as a last resort, with
-// the cap stated. The old text invited "call shell_output to wait".
-func TestRunningJobStatusSteersAwayFromWaiting(t *testing.T) {
+// One rule per situation: a run that can be woken ends the turn, one that
+// cannot waits with shell_output. Never both, never "you will be told" where
+// nothing will tell.
+func TestRunningJobStatusSaysHowToWait(t *testing.T) {
 	shrinkJobs(t)
-	out := runTerm(t, context.Background(), map[string]any{"command": sleepCmd(30), "background": true})
-	id := regexp.MustCompile(`job-\d+`).FindString(out)
-	if id == "" {
-		t.Fatal(out)
+	waking := NewJobSet()
+	waking.AoTerminar(func() {})
+	cases := []struct {
+		name        string
+		ctx         context.Context
+		want, never []string
+	}{
+		{"woken", WithJobSet(context.Background(), waking),
+			[]string{"You will be woken by a new [shell] message when it exits", "END YOUR TURN", "Do not call shell_output to wait", "shell_kill"},
+			[]string{"CANNOT WAKE", "do other work"}},
+		{"set without host", WithJobSet(context.Background(), NewJobSet()),
+			[]string{"THIS RUN CANNOT WAKE YOU", `"waitSecs":300`, "repeating until it finishes", "interactive session"},
+			[]string{"You will be woken", "END YOUR TURN"}},
+		{"no set", context.Background(),
+			[]string{"THIS RUN CANNOT WAKE YOU"},
+			[]string{"You will be woken", "END YOUR TURN"}},
 	}
-	j, ok := lookupJob(id)
-	if !ok {
-		t.Fatalf("job %s not registered", id)
-	}
-	st := j.status("")
-	for _, want := range []string{
-		"you will be told when it ends",
-		"do other work now",
-		"output file",
-		"only when nothing else is left to do",
-		"capped at 300 s",
-		"shell_kill",
-		id,
-	} {
-		if !strings.Contains(st, want) {
-			t.Errorf("status lacks %q:\n%s", want, st)
+	for _, c := range cases {
+		out := runTerm(t, c.ctx, map[string]any{"command": sleepCmd(30), "background": true})
+		id := regexp.MustCompile(`job-\d+`).FindString(out)
+		peek, err := specTerminalOutput().Exec(c.ctx, "", json.RawMessage(`{"jobID":"`+id+`","waitSecs":0}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, text := range []string{out, peek} {
+			for _, want := range c.want {
+				if !strings.Contains(text, want) {
+					t.Errorf("%s: status lacks %q:\n%s", c.name, want, text)
+				}
+			}
+			for _, never := range c.never {
+				if strings.Contains(text, never) {
+					t.Errorf("%s: status must not say %q:\n%s", c.name, never, text)
+				}
+			}
+		}
+		if _, err := specTerminalKill().Exec(c.ctx, "", json.RawMessage(`{"jobID":"`+id+`"}`)); err != nil {
+			t.Fatal(err)
 		}
 	}
-	if strings.Contains(st, "to wait for it and read new output") {
-		t.Errorf("status still invites waiting:\n%s", st)
-	}
-	b, _ := json.Marshal(map[string]any{"jobID": id})
-	_, _ = specTerminalKill().Exec(context.Background(), "", b)
 }
 
 // The status quotes the cap that is in force, not a hard-coded number.
@@ -111,7 +123,7 @@ func TestRunningJobStatusQuotesCurrentCap(t *testing.T) {
 	if !ok {
 		t.Fatalf("job %q not registered: %s", id, out)
 	}
-	if st := j.status(""); !strings.Contains(st, "capped at 90 s") {
+	if st := j.status(""); !strings.Contains(st, `"waitSecs":90`) {
 		t.Errorf("status does not quote the current cap:\n%s", st)
 	}
 	b, _ := json.Marshal(map[string]any{"jobID": id})

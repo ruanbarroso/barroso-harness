@@ -148,6 +148,7 @@ func Montar(ctx context.Context, cfg config.Config, sess *runtime.Session, cwd s
 	// The shell tool reports a background job's end to this set (found in the
 	// tool ctx); the host turns it into a notice turn.
 	js := tools.NewJobSet()
+	js.SetJournal(sess.JobJournal) // so a resume can report jobs lost in a restart
 	sess.DefinirJobs(js)
 
 	return &Conjunto{manager: manager, mcpManager: mm, jobs: js}, warnings

@@ -785,6 +785,9 @@ var reSubDone = regexp.MustCompile(`^## (\S+) (\S+) \(([^)]*)\)`)
 // reJobDone matches a background job's row in a "[shell]" notice.
 var reJobDone = regexp.MustCompile(`^## (job-\d+) exit (-?\d+) \(([^)]*)\)`)
 
+// reJobLost matches the row of a job lost in a restart.
+var reJobLost = regexp.MustCompile(`^## (job-\d+) lost$`)
+
 // AvisoSubagentes draws one row per finished sub-agent of the notice.
 func (t *screen) AvisoSubagentes(text string) {
 	t.mu.Lock()
@@ -793,6 +796,11 @@ func (t *screen) AvisoSubagentes(text string) {
 	for _, l := range strings.Split(text, "\n") {
 		if m := reJobDone.FindStringSubmatch(l); m != nil {
 			t.appendLocked("", grayf("background job "+m[1]+" finished (exit "+m[2]+", "+m[3]+")"))
+			n++
+			continue
+		}
+		if m := reJobLost.FindStringSubmatch(l); m != nil {
+			t.appendLocked("", grayf("background job "+m[1]+" lost in a restart"))
 			n++
 			continue
 		}

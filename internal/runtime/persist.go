@@ -111,6 +111,7 @@ func (s *Session) Resume() error {
 	}
 	s.history = eventsToMessages(s.store, events)
 	s.closeOrphanToolCalls()
+	s.reportLostJobs()
 	return nil
 }
 

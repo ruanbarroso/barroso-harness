@@ -14,7 +14,7 @@ var depthDay = time.Date(2026, 10, 19, 0, 0, 0, 0, time.UTC)
 func TestDepthRootPromptUnchanged(t *testing.T) {
 	for _, spawn := range []bool{true, false} {
 		want := systemPrompt("/w", "rule", spawn, depthDay, "")
-		if got := systemPromptDepth("/w", "rule", spawn, depthDay, "", 0); got != want {
+		if got := systemPromptDepth("/w", "rule", spawn, depthDay, "", 0, true); got != want {
 			t.Fatalf("root prompt changed (spawn=%v)", spawn)
 		}
 		if strings.Contains(want, "Agent depth") {
@@ -24,7 +24,7 @@ func TestDepthRootPromptUnchanged(t *testing.T) {
 }
 
 func TestDepthChildIdentity(t *testing.T) {
-	p := systemPromptDepth("/w", "", true, depthDay, "", 1)
+	p := systemPromptDepth("/w", "", true, depthDay, "", 1, true)
 	for _, want := range []string{"## Agent depth", "non-root sub-agent", "depth=1", "still delegate", "- subagent is available"} {
 		if !strings.Contains(p, want) {
 			t.Fatalf("child prompt lacks %q:\n%s", want, p)
@@ -33,7 +33,7 @@ func TestDepthChildIdentity(t *testing.T) {
 }
 
 func TestDepthGrandchildIdentity(t *testing.T) {
-	p := systemPromptDepth("/w", "", true, depthDay, "", 2)
+	p := systemPromptDepth("/w", "", true, depthDay, "", 2, true)
 	for _, want := range []string{"## Agent depth", "maximum depth", "depth=2", "cannot delegate"} {
 		if !strings.Contains(p, want) {
 			t.Fatalf("grandchild prompt lacks %q:\n%s", want, p)

@@ -292,7 +292,7 @@ func (m *mcpManager) specAdd() tools.Spec {
 		Name: "mcp_add",
 		Description: "Adds a NEW MCP server, connects right away and saves it to config.json. " +
 			"stdio: provide command (and args/env). http (streamable HTTP): provide url (and headers). " +
-			"The server's tools become available from the next call on. Fails if the name exists: change it with mcp_edit.",
+			"The server's tools become available from the next call on. If they are not in your function list, run them with tool_call. Fails if the name exists: change it with mcp_edit.",
 		Schema: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
