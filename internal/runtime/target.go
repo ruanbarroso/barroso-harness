@@ -119,11 +119,50 @@ func (a *appendix) parseFacts(summary string) {
 	for _, l := range strings.Split(summary[i:], "\n") {
 		switch {
 		case strings.HasPrefix(l, "- user asked: "):
-			a.addUser(strings.TrimPrefix(l, "- user asked: "))
+			// Summaries written before notices were skipped may list them.
+			if u := strings.TrimPrefix(l, "- user asked: "); !isHostNotice(u) {
+				a.addUser(u)
+			}
 		case strings.HasPrefix(l, "- read "), strings.HasPrefix(l, "- changed "):
 			a.addFile(strings.TrimPrefix(l, "- "))
 		}
 	}
+}
+
+// Headers of the harness's own notices of finished work, and the endings a
+// sub-agent notice has when the REPL glues the user's request after it.
+var (
+	hostNoticePrefixes = []string{"[shell] Background jobs finished", "[subagents] Sub-agents finished"}
+	hostNoticeEndings  = []string{"running now.\n\n---\n", "arrive the same way.\n\n---\n"}
+)
+
+func isHostNotice(s string) bool {
+	for _, p := range hostNoticePrefixes {
+		if strings.HasPrefix(s, p) {
+			return true
+		}
+	}
+	return false
+}
+
+// userWords returns what the user wrote in a user message: nothing for a
+// harness notice, the request alone when a notice was glued before it. A long
+// watch produces a notice per cycle, which would push the user's requests out
+// of the bounded list.
+func userWords(s string) string {
+	if !isHostNotice(s) {
+		return s
+	}
+	at := -1
+	for _, end := range hostNoticeEndings {
+		if i := strings.LastIndex(s, end); i >= 0 && i+len(end) > at {
+			at = i + len(end)
+		}
+	}
+	if at < 0 {
+		return ""
+	}
+	return strings.TrimSpace(s[at:])
 }
 
 // collect adds the facts of a span of the history.
@@ -138,7 +177,7 @@ func (a *appendix) collect(h []dealer.Mensagem) {
 				a.parseFacts(c)
 			case isSynthetic(c):
 			default:
-				a.addUser(clip(strings.Join(strings.Fields(c), " "), maxFactUser))
+				a.addUser(clip(strings.Join(strings.Fields(userWords(c)), " "), maxFactUser))
 			}
 		case "tool_call":
 			switch m.ToolName {
