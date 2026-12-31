@@ -91,6 +91,11 @@ func (a *Agente) models(cfg config.Config) []dealer.CatalogModel {
 // exposes it, otherwise the agent's.
 func (a *Agente) sessionConfig(s *session) (config.Config, configurable) {
 	if c, ok := s.turn.(configurable); ok {
+		a.mu.Lock()
+		defer a.mu.Unlock()
+		if s.pendingCfg != nil {
+			return *s.pendingCfg, c
+		}
 		return c.Config(), c
 	}
 	return a.cfg, nil
@@ -162,8 +167,30 @@ func (a *Agente) syncCatalogWindow(s *session) {
 	if window > 0 {
 		cfg.JanelaSource = config.FonteCatalogo
 	}
-	c.Configure(cfg)
+	a.configure(s, c, cfg)
 	a.logf("acp: session %s: context window = %d (catalog)", s.id, window)
+}
+
+// configure applies cfg to the session, or, while a turn the agent started on
+// its own is using it, keeps it for when that turn ends. The client may not
+// know such a turn is running, so refusing would fail the user's next message.
+func (a *Agente) configure(s *session, c configurable, cfg config.Config) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if s.autoIdle != nil {
+		s.pendingCfg = &cfg
+		return
+	}
+	s.pendingCfg = nil
+	c.Configure(cfg)
+}
+
+// applyPendingConfigLocked applies what configure deferred. a.mu held.
+func (a *Agente) applyPendingConfigLocked(s *session) {
+	if c, ok := s.turn.(configurable); ok && s.pendingCfg != nil {
+		c.Configure(*s.pendingCfg)
+	}
+	s.pendingCfg = nil
 }
 
 // sessionState is what session/new and session/load add to their result.
@@ -228,7 +255,7 @@ func (a *Agente) applyOption(s *session, id, value string) string {
 	default:
 		return "unknown config option: " + id
 	}
-	c.Configure(cfg)
+	a.configure(s, c, cfg)
 	a.logf("acp: session %s: %s = %s", s.id, id, value)
 	return ""
 }

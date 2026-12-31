@@ -25,13 +25,15 @@ package acp
 //   - The queue is bounded (maxQueuedPrompts); beyond that the prompt gets
 //     -32001 (CodTurnoRodando), the old answer.
 //
-// Cancellation: session/cancel stops the turn that is running and does NOT
-// discard the queue: the queued prompts are later, separate requests of the
-// user, and the next one starts right after the cancelled turn ends. The
-// client that wants to drop them too sends
-// params._meta["barroso/clearQueue"]=true in the same session/cancel; each
-// discarded prompt is answered with -32000. Closing the session
-// (FecharSessao) or cancelling the Handle ctx always discards the queue.
+// Cancellation: a cancelled prompt, running or queued, is answered with the
+// result {"stopReason":"cancelled"}. session/cancel on a client turn stops that
+// turn and does NOT discard the queue: the queued prompts are later, separate
+// requests of the user, and the next one starts right after the cancelled turn
+// ends. On a turn the agent started on its own, it also cancels the queued
+// prompts: the client does not necessarily know that turn exists, and its Stop
+// is aimed at the prompt it sent. params._meta["barroso/clearQueue"]=true
+// drops the queue in every case. Closing the session (FecharSessao) or
+// cancelling the Handle ctx always discards the queue.
 
 import (
 	"context"
@@ -101,7 +103,8 @@ func (a *Agente) advanceLocked(s *session) (next *startable, dropped []*queuedPr
 	return nil, dropped
 }
 
-// discard answers each prompt with an error and releases its slot in running.
+// discard answers each queued prompt as cancelled and releases its slot in
+// running. During a shutdown nothing is answered (see Desligar).
 func (a *Agente) discard(dropped []*queuedPrompt, reason string) {
 	for _, q := range dropped {
 		if q.stopWait != nil {
@@ -111,10 +114,22 @@ func (a *Agente) discard(dropped []*queuedPrompt, reason string) {
 		if msg == "" {
 			msg = errorMessage(q.ctx.Err())
 		}
-		a.respond(q.w, NovoErro(q.reqID, CodErroAgente, msg))
+		if !a.isShutting() {
+			a.respond(q.w, promptResult(q.reqID, stopCancelled))
+		}
 		a.logf("acp: queued prompt discarded: %s", msg)
 		a.running.Done()
 	}
+}
+
+// Stop reasons of a session/prompt result.
+const (
+	stopEndTurn   = "end_turn"
+	stopCancelled = "cancelled"
+)
+
+func promptResult(id json.RawMessage, stopReason string) Response {
+	return NovaResposta(id, map[string]any{"stopReason": stopReason})
 }
 
 // enqueueLocked appends q to the queue. ok=false when it is full. a.mu held.
@@ -137,8 +152,10 @@ func (a *Agente) waitKeepalive(s *session, q *queuedPrompt) func() {
 	rend := &acpRenderer{a: a, w: q.w, session: s.id}
 	t := time.NewTicker(keepaliveInterval)
 	done := make(chan struct{})
+	exited := make(chan struct{})
 	var once sync.Once
 	go func() {
+		defer close(exited)
 		defer t.Stop()
 		for {
 			select {
@@ -153,7 +170,8 @@ func (a *Agente) waitKeepalive(s *session, q *queuedPrompt) func() {
 			}
 		}
 	}()
-	return func() { once.Do(func() { close(done) }) }
+	// Waits for the goroutine: no keepalive may follow the prompt's response.
+	return func() { once.Do(func() { close(done); <-exited }) }
 }
 
 // announceQueued tells the client the prompt is waiting.
@@ -186,10 +204,16 @@ func (a *Agente) runTurn(s *session, st *startable) {
 	// connector gives up on 10 minutes of silence. A periodic notification —
 	// progress, not content — keeps the wire speaking while the turn runs.
 	stop := a.keepalive(rend, st.ctx)
-	err := s.turn.Send(st.ctx, rend, s.cwd, q.text)
+	err := a.sendGuarded(st.ctx, s, rend, q.text)
 	stop()
 
 	a.mu.Lock()
+	// The turn saw any failed notice in the history: no need to run it again.
+	if err == nil && s.retryMark != nil && s.retryMark.Recorded {
+		s.retryText, s.retryMark, s.noticeRetries = "", nil, 0
+	}
+	cancelled := err != nil && st.ctx.Err() != nil
+	shutting := a.shutting
 	idle := s.idle
 	next, dropped := a.advanceLocked(s)
 	if next == nil {
@@ -201,11 +225,18 @@ func (a *Agente) runTurn(s *session, st *startable) {
 		close(idle)
 	}
 	st.cancel()
-	if err != nil {
+	switch {
+	case shutting:
+		// No answer: the client sees the process exit, as with a kill.
+		a.logf("acp: turn of session %s interrupted by shutdown", s.id)
+	case cancelled:
+		a.respond(q.w, promptResult(q.reqID, stopCancelled))
+		a.logf("acp: turn of session %s cancelled", s.id)
+	case err != nil:
 		a.respond(q.w, NovoErro(q.reqID, CodErroAgente, errorMessage(err)))
 		a.logf("acp: turn of session %s failed: %v", s.id, err)
-	} else {
-		a.respond(q.w, NovaResposta(q.reqID, map[string]any{}))
+	default:
+		a.respond(q.w, promptResult(q.reqID, stopEndTurn))
 		a.logf("acp: turn of session %s completed", s.id)
 	}
 	a.discard(dropped, "")
@@ -220,7 +251,7 @@ func (a *Agente) startAfterAuto(s *session) {
 	a.mu.Lock()
 	var next *startable
 	var dropped []*queuedPrompt
-	if s.cancel == nil {
+	if s.cancel == nil && !a.shutting {
 		next, dropped = a.advanceLocked(s)
 	}
 	a.mu.Unlock()
@@ -253,7 +284,51 @@ func (a *Agente) FecharSessao(id string) bool {
 	if auto != nil {
 		auto()
 	}
-	a.discard(dropped, "session closed; queued prompt discarded")
+	a.discard(dropped, "session closed")
 	a.logf("acp: session %s closed", id)
 	return true
+}
+
+func (a *Agente) isShutting() bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.shutting
+}
+
+// Desligar stops the agent for a process shutdown (SIGTERM): the turns in
+// flight are cancelled and waited for up to timeout, so what they did reaches
+// the session log, and nothing new starts. Self-started turns still emit their
+// turnEnd; session/prompts are left unanswered, so the client treats the exit
+// as it always did.
+func (a *Agente) Desligar(timeout time.Duration) {
+	a.mu.Lock()
+	a.shutting = true
+	var cancels []context.CancelFunc
+	var dropped []*queuedPrompt
+	for _, s := range a.sessions {
+		dropped = append(dropped, s.queue...)
+		dropped = append(dropped, s.cancelled...)
+		s.queue, s.cancelled = nil, nil
+		if s.cancel != nil {
+			cancels = append(cancels, s.cancel)
+		}
+		if s.autoCancel != nil {
+			cancels = append(cancels, s.autoCancel)
+		}
+	}
+	a.mu.Unlock()
+	for _, c := range cancels {
+		c()
+	}
+	a.discard(dropped, "agent shutting down")
+	done := make(chan struct{})
+	go func() {
+		a.running.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(timeout):
+		a.logf("acp: shutdown: turns still running after %s", timeout)
+	}
 }

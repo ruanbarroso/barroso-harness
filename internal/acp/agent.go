@@ -6,11 +6,12 @@
 // client sends it, and the absence of the others is a decision, not an
 // oversight:
 //
-//	initialize     → protocolVersion echoed (what the client sent, if >0)
+//	initialize     → protocolVersion 1
 //	session/new    → creates a session with cwd; id "s-<8hex>"
 //	session/prompt → turn; session/update notifications during, response at the end
-//	session/cancel → cancels that session's in-flight turn
-//	session/load, session/resume → reopen a recorded session, replaying its history
+//	session/cancel → cancels that session's in-flight turn (request or notification)
+//	session/load   → reopens a recorded session, replaying its history
+//	session/resume → the same without the replay
 //	session/set_config_option, session/set_model → model / reasoning effort
 //	                 of the session (config_options.go)
 //
@@ -95,10 +96,16 @@ type session struct {
 	autoIdle   chan struct{}
 	wake       chan struct{}
 	fetch      func() (string, bool)
-	// retryText is a notice whose turn failed and must be delivered again;
-	// noticeRetries counts the consecutive failures (subagent_notice.go).
+	// retryText is a notice whose turn failed and must be delivered again (and
+	// retryMark whether it is in the history already); noticeRetries counts the consecutive failures (subagent_notice.go).
 	retryText     string
+	retryMark     *runtime.PromptMark
 	noticeRetries int
+
+	// cancelled holds prompts cancelled with a self-started turn, answered when
+	// it has ended. pendingCfg is a model/effort change asked during it.
+	cancelled  []*queuedPrompt
+	pendingCfg *config.Config
 
 	// childRenderers keep tool-call IDs stable between each child's start and result.
 	childRenderers map[string]*acpRenderer
@@ -120,7 +127,13 @@ type Agente struct {
 	// process died: AvisarSubagentes ignores sessions that are not registered.
 	AposCarregar func(sessionID string)
 
+	// NewSessionWith and LoadSessionWith, when set, replace Fabrica and
+	// Carregar for a host that needs what the client asked of the session.
+	NewSessionWith  func(config.Config, SessionSetup) (Turno, string)
+	LoadSessionWith func(config.Config, string, SessionSetup) (Turno, error)
+
 	mu       sync.Mutex
+	shutting bool // Desligar was called
 	sessions map[string]*session
 
 	writeMu sync.Mutex   // serializes writes to the wire
@@ -231,10 +244,13 @@ func (a *Agente) Handle(ctx context.Context, r io.Reader, w io.Writer) error {
 	return ctx.Err()
 }
 
-// dispatch handles one request. A client notification (no id) is ignored —
-// the agent defines no inbound notifications in this scope.
+// dispatch handles one request. The only inbound notification is
+// session/cancel (ACP defines it as one); the others are ignored.
 func (a *Agente) dispatch(ctx context.Context, w io.Writer, req Request) error {
 	if !req.TemID() {
+		if req.Method == MetCancel {
+			return a.cancel(w, req)
+		}
 		a.logf("acp: client notification ignored: %s", req.Method)
 		return nil
 	}
@@ -248,10 +264,8 @@ func (a *Agente) dispatch(ctx context.Context, w io.Writer, req Request) error {
 	case MetCancel:
 		return a.cancel(w, req)
 	case MetLoad, MetResume:
-		// session/resume is an alias of session/load here: both reopen a
-		// recorded session and replay it. A real resume-only agent (new id per
-		// resume) would differ, but the bh reuses the recorded id, so the
-		// client can use either name and get the same session back.
+		// Both reopen the recorded session under the same id; only load
+		// replays it.
 		return a.loadSession(w, req)
 	case MetSetConfig:
 		return a.setConfigOption(w, req)
@@ -277,17 +291,19 @@ func (a *Agente) initialize(w io.Writer, req Request) error {
 			return WriteError(w, req.ID, CodParams, "invalid params: "+err.Error())
 		}
 	}
-	v := 1
-	if f, ok := p.ProtocolVersion.(float64); ok && int(f) > 0 {
-		v = int(f)
-	}
+	// The only version this agent speaks: a client asking for a newer one is
+	// told 1, as the protocol requires.
+	const v = 1
 	// Omitted or null means unsupported; {} advertises the whole contract.
 	sess, _ := p.ClientCapabilities["session"].(map[string]any)
 	a.compaction.Store(sess != nil && sess["compaction"] != nil)
 	caps := map[string]any{
-		"loadSession": a.Carregar != nil,
+		"loadSession": a.canLoad(),
 	}
-	meta := map[string]any{PromptQueueCap: true}
+	if a.NewSessionWith != nil {
+		caps["mcpCapabilities"] = map[string]any{"http": true, "sse": false}
+	}
+	meta := map[string]any{PromptQueueCap: true, TurnStartMeta: true}
 	if a.subNotices.Load() {
 		meta[SubagentNoticesCap] = true
 		meta[SubagentActivityCap] = true
@@ -307,7 +323,8 @@ func (a *Agente) newSession(w io.Writer, req Request) error {
 		CWD string `json:"cwd"`
 		// Model is an extension: a model id (same provider) for this session
 		// only, instead of the agent's default. Sub-agents inherit it.
-		Model string `json:"model"`
+		Model      string      `json:"model"`
+		MCPServers []MCPServer `json:"mcpServers"`
 	}
 	if len(req.Params) > 0 {
 		if err := json.Unmarshal(req.Params, &p); err != nil {
@@ -329,7 +346,13 @@ func (a *Agente) newSession(w io.Writer, req Request) error {
 			cwd = "."
 		}
 	}
-	turn, id := a.Fabrica(cfg)
+	var turn Turno
+	var id string
+	if a.NewSessionWith != nil {
+		turn, id = a.NewSessionWith(cfg, SessionSetup{CWD: cwd, MCPServers: p.MCPServers})
+	} else {
+		turn, id = a.Fabrica(cfg)
+	}
 	a.mu.Lock()
 	// An id collision is unlikely (32 bits), but a repeated id would overwrite
 	// a live session; spinning until a free one is found is cheap.
@@ -348,7 +371,8 @@ func (a *Agente) newSession(w io.Writer, req Request) error {
 
 // ── session/load ───────────────────────────────────────────────────────────
 
-// loadSession reopens a recorded session. Per the protocol, the agent REPLAYS
+// loadSession reopens a recorded session. Per the protocol, on session/load
+// (not on session/resume) the agent REPLAYS
 // the conversation to the client as session/update notifications —
 // user_message_chunk, agent_message_chunk and tool_call — and only then
 // responds. That way the editor redraws the history without keeping state of
@@ -358,12 +382,13 @@ func (a *Agente) newSession(w io.Writer, req Request) error {
 // over an in-flight turn); a session unknown on disk is a -32602 error with
 // the id.
 func (a *Agente) loadSession(w io.Writer, req Request) error {
-	if a.Carregar == nil {
+	if !a.canLoad() {
 		return WriteError(w, req.ID, CodMetodo, "session/load not supported (loadSession=false)")
 	}
 	var p struct {
-		SessionID string `json:"sessionId"`
-		CWD       string `json:"cwd"`
+		SessionID  string      `json:"sessionId"`
+		CWD        string      `json:"cwd"`
+		MCPServers []MCPServer `json:"mcpServers"`
 	}
 	if len(req.Params) > 0 {
 		if err := json.Unmarshal(req.Params, &p); err != nil {
@@ -395,7 +420,13 @@ func (a *Agente) loadSession(w io.Writer, req Request) error {
 		}
 		turn = live.turn
 	} else {
-		t, err := a.Carregar(a.cfg, p.SessionID)
+		var t Turno
+		var err error
+		if a.LoadSessionWith != nil {
+			t, err = a.LoadSessionWith(a.cfg, p.SessionID, SessionSetup{CWD: cwd, MCPServers: p.MCPServers})
+		} else {
+			t, err = a.Carregar(a.cfg, p.SessionID)
+		}
 		if err != nil {
 			// A lock (or other transient failure) is NOT a missing session.
 			// Answering -32602 made the connector fall back to session/new and
@@ -413,7 +444,7 @@ func (a *Agente) loadSession(w io.Writer, req Request) error {
 		a.mu.Unlock()
 	}
 
-	if h, ok := turn.(withHistory); ok {
+	if h, ok := turn.(withHistory); ok && req.Method == MetLoad {
 		a.replay(w, p.SessionID, h.History())
 	}
 	a.logf("acp: session %s loaded in %s", p.SessionID, cwd)
@@ -494,11 +525,8 @@ func shortEcho(s string) string {
 
 func (a *Agente) prompt(ctx context.Context, w io.Writer, req Request) error {
 	var p struct {
-		SessionID string `json:"sessionId"`
-		Prompt    []struct {
-			Type string `json:"type"`
-			Text string `json:"text"`
-		} `json:"prompt"`
+		SessionID string        `json:"sessionId"`
+		Prompt    []promptBlock `json:"prompt"`
 	}
 	if len(req.Params) > 0 {
 		if err := json.Unmarshal(req.Params, &p); err != nil {
@@ -513,16 +541,9 @@ func (a *Agente) prompt(ctx context.Context, w io.Writer, req Request) error {
 		return WriteError(w, req.ID, CodErroAgente, "unknown session: "+p.SessionID)
 	}
 
-	// Prompt text = concatenation of the type=text blocks. Blocks of another
-	// type (image, audio, resource) do not go into the request: the harness is
-	// text-only in this scope, and failing would be worse than ignoring — the
-	// client sees the remaining text.
-	promptText := ""
-	for _, b := range p.Prompt {
-		if b.Type != "" && b.Type != "text" {
-			continue
-		}
-		promptText += b.Text
+	promptText, ignored := joinPrompt(p.Prompt)
+	if ignored > 0 {
+		a.logf("acp: session %s: %d prompt block(s) of an unsupported type ignored", p.SessionID, ignored)
 	}
 	if promptText == "" {
 		return WriteError(w, req.ID, CodParams, "invalid params: prompt has no text block")
@@ -530,6 +551,10 @@ func (a *Agente) prompt(ctx context.Context, w io.Writer, req Request) error {
 
 	q := &queuedPrompt{ctx: ctx, w: w, reqID: req.ID, text: promptText}
 	a.mu.Lock()
+	if a.shutting {
+		a.mu.Unlock()
+		return nil
+	}
 	if s.closed {
 		a.mu.Unlock()
 		return WriteError(w, req.ID, CodErroAgente, "unknown session: "+p.SessionID)
@@ -555,8 +580,8 @@ func (a *Agente) prompt(ctx context.Context, w io.Writer, req Request) error {
 	// The turn ctx dies on session/cancel OR on the Handle ctx, whichever
 	// comes first.
 	st := a.claimLocked(s, q)
-	a.mu.Unlock()
 	a.running.Add(1)
+	a.mu.Unlock()
 	go a.runTurn(s, st)
 	return nil
 }
@@ -569,8 +594,10 @@ func (a *Agente) prompt(ctx context.Context, w io.Writer, req Request) error {
 func (a *Agente) keepalive(rend *acpRenderer, ctx context.Context) func() {
 	t := time.NewTicker(keepaliveInterval)
 	done := make(chan struct{})
+	exited := make(chan struct{})
 	var once sync.Once
 	go func() {
+		defer close(exited)
 		for {
 			select {
 			case <-t.C:
@@ -584,7 +611,8 @@ func (a *Agente) keepalive(rend *acpRenderer, ctx context.Context) func() {
 			}
 		}
 	}()
-	return func() { once.Do(func() { close(done) }) }
+	// Waits for the goroutine: no keepalive may follow the end of the turn.
+	return func() { once.Do(func() { close(done); <-exited }) }
 }
 
 // errorMessage swaps Go's terse "context canceled" for a sentence the ACP
@@ -606,42 +634,58 @@ func (a *Agente) cancel(w io.Writer, req Request) error {
 		SessionID string         `json:"sessionId"`
 		Meta      map[string]any `json:"_meta"`
 	}
+	// A notification never gets a response, not even an error.
+	fail := func(code int, msg string) error {
+		if !req.TemID() {
+			a.logf("acp: session/cancel ignored: %s", msg)
+			return nil
+		}
+		return WriteError(w, req.ID, code, msg)
+	}
 	if len(req.Params) > 0 {
 		if err := json.Unmarshal(req.Params, &p); err != nil {
-			return WriteError(w, req.ID, CodParams, "invalid params: "+err.Error())
+			return fail(CodParams, "invalid params: "+err.Error())
 		}
 	}
 	if p.SessionID == "" {
-		return WriteError(w, req.ID, CodParams, "invalid params: sessionId is required")
+		return fail(CodParams, "invalid params: sessionId is required")
 	}
 	s, ok := a.lookupSession(p.SessionID)
 	if !ok {
-		return WriteError(w, req.ID, CodErroAgente, "unknown session: "+p.SessionID)
+		return fail(CodErroAgente, "unknown session: "+p.SessionID)
 	}
-	// By default the queue survives the cancellation (prompt_queue.go): the
-	// queued prompts are separate requests and the next one starts when the
-	// cancelled turn ends. The client asks to drop them with _meta.
+	// The queue survives the cancellation of a client turn, not that of a
+	// self-started one (prompt_queue.go). The client asks to drop it with _meta.
 	clear, _ := p.Meta[ClearQueueMeta].(bool)
 	a.mu.Lock()
 	c := s.cancel
 	auto := s.autoCancel
 	var dropped []*queuedPrompt
-	if clear {
+	if clear || c == nil {
 		dropped = s.queue
 		s.queue = nil
 	}
-	a.mu.Unlock()
-	a.discard(dropped, "queued prompt discarded by the client (session/cancel)")
+	if s.autoIdle != nil {
+		s.cancelled = append(s.cancelled, dropped...)
+		dropped = nil
+	}
+	// Cancelled under the lock: a self-started turn cannot end in between and
+	// hand the session over unnoticed.
 	if auto != nil {
 		auto()
 	}
+	if c != nil {
+		c()
+	}
+	a.mu.Unlock()
+	a.discard(dropped, "cancelled by session/cancel")
 	if c != nil || auto != nil {
-		if c != nil {
-			c()
-		}
 		a.logf("acp: cancellation requested for session %s", s.id)
 	} else {
 		a.logf("acp: cancellation with no in-flight turn in session %s", s.id)
+	}
+	if !req.TemID() {
+		return nil
 	}
 	return a.respond(w, NovaResposta(req.ID, map[string]any{}))
 }

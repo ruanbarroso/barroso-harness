@@ -80,6 +80,31 @@ type block struct {
 	Text string `json:"text"`
 }
 
+// UnmarshalJSON requires the ACP ToolCallContent wrapper in the array form.
+func (b *block) UnmarshalJSON(raw []byte) error {
+	var w struct {
+		Type    string `json:"type"`
+		Text    string `json:"text"`
+		Content *struct {
+			Type string `json:"type"`
+			Text string `json:"text"`
+		} `json:"content"`
+	}
+	if err := json.Unmarshal(raw, &w); err != nil {
+		return err
+	}
+	b.Type, b.Text = w.Type, w.Text
+	if w.Type == "content" && w.Content != nil {
+		b.Type, b.Text = w.Content.Type, w.Content.Text
+	}
+	return nil
+}
+
+func stopReasonOf(l line) string {
+	s, _ := l.Result["stopReason"].(string)
+	return s
+}
+
 func (c *Content) UnmarshalJSON(b []byte) error {
 	c.Blocks = nil
 	if len(trimSpaceJSON(b)) == 0 || string(trimSpaceJSON(b)) == "null" {
@@ -375,7 +400,7 @@ func TestDecodeLineInvalidJSONReturnsError(t *testing.T) {
 
 // ── initialize ─────────────────────────────────────────────────────────────
 
-func TestInitializeEchoesClientVersion(t *testing.T) {
+func TestInitializeNewerVersionIsAnsweredWithOne(t *testing.T) {
 	f := newFakeTurn()
 	h := setup(t, f)
 	h.send(t, MetInitialize, 1, map[string]any{"protocolVersion": 5})
@@ -384,8 +409,8 @@ func TestInitializeEchoesClientVersion(t *testing.T) {
 	if r.Error != nil {
 		t.Fatalf("initialize failed: %+v", r.Error)
 	}
-	if v, ok := r.Result["protocolVersion"].(float64); !ok || int(v) != 5 {
-		t.Fatalf("protocolVersion should echo 5, got %v", r.Result["protocolVersion"])
+	if v, ok := r.Result["protocolVersion"].(float64); !ok || int(v) != 1 {
+		t.Fatalf("protocolVersion 5 should be answered with 1, got %v", r.Result["protocolVersion"])
 	}
 }
 
@@ -544,8 +569,8 @@ func TestPromptHappyPathEmitsChunkThenEmptyResponse(t *testing.T) {
 	if resp.Error != nil {
 		t.Fatalf("prompt should succeed: %+v", resp.Error)
 	}
-	if len(resp.Result) != 0 {
-		t.Fatalf("prompt result should be an empty {}, got %v", resp.Result)
+	if stopReasonOf(resp) != "end_turn" {
+		t.Fatalf("prompt result should carry stopReason end_turn, got %v", resp.Result)
 	}
 	if string(resp.ID) != "3" {
 		t.Fatalf("response should reference id 3, got %s", resp.ID)
@@ -817,7 +842,7 @@ func TestCancelInterruptsInFlightTurn(t *testing.T) {
 
 	h.send(t, MetCancel, 4, map[string]any{"sessionId": id})
 
-	// The in-flight prompt returns a cancellation error, and the cancel
+	// The in-flight prompt answers stopReason cancelled, and the cancel
 	// response also arrives — the two lines may come in either order.
 	ls = waitLines(t, h.out, 3)
 
@@ -830,11 +855,8 @@ func TestCancelInterruptsInFlightTurn(t *testing.T) {
 			cancelResp = &ls[i]
 		}
 	}
-	if promptResp == nil || promptResp.Error == nil || promptResp.Error.Code != CodErroAgente {
-		t.Fatalf("cancelled prompt should give error -32000, got %+v", promptResp)
-	}
-	if !strings.Contains(strings.ToLower(promptResp.Error.Message), "cancel") {
-		t.Fatalf("message should mention cancellation: %q", promptResp.Error.Message)
+	if promptResp == nil || promptResp.Error != nil || stopReasonOf(*promptResp) != "cancelled" {
+		t.Fatalf("cancelled prompt should give stopReason cancelled, got %+v", promptResp)
 	}
 	if cancelResp == nil || cancelResp.Error != nil {
 		t.Fatalf("session/cancel should respond {} successfully, got %+v", cancelResp)
