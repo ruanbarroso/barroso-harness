@@ -60,10 +60,11 @@ func spawnSpecDe(g *Gerente, prefix, dono string) tools.Spec {
 	return tools.Spec{
 		Name: prefix,
 		Description: "Call it ONCE per turn, with all requests in prompts[]. Launches one or SEVERAL sub-agents at once, in the BACKGROUND, and returns their ids immediately. " +
-			"Each sub-agent runs autonomously with the built-in tools (terminal, files). " +
+			"Each sub-agent runs on its own with the shell, file, search and web tools. It does NOT have your MCP server tools, cannot see this " +
+			"conversation and cannot wait or be woken: never give it a waiting, watching or scheduled task — do that yourself with shell background. " +
 			"Sub-agents form at most three levels (you, your sub-agents, theirs): a sub-agent launched by a sub-agent cannot launch more. There is no limit on count or concurrency: they all start together. " +
 			"You cannot wait for them: when each sub-agent finishes, fails or dies, its result arrives " +
-			"on its own as a new message, in a new turn. A second call in the same turn is REJECTED with an error. " +
+			"on its own as a new message (usually a new turn). A second call in the same turn is REJECTED with an error. " +
 			"Never launch tasks to pass the time or to wait. After launching, only do work that does not " +
 			"depend on the results, or END THE TURN telling the user what you launched and that you are waiting. " +
 			"" + prefix + "_status only reports progress when the user asks; it is not a way to wait.",
@@ -137,7 +138,7 @@ func spawnSpecDe(g *Gerente, prefix, dono string) tools.Spec {
 			if !g.firstSpawnOfTurn(dono, ctx) {
 				return "", fmt.Errorf("%s", "sub-agents were already launched this turn; put them all in a single "+
 					prefix+" call with prompts[]. Do not launch tasks to wait: END THE TURN now "+
-					"telling the user — the results arrive on their own in a new turn")
+					"telling the user — the results arrive on their own as new messages")
 			}
 			var ids []string
 			for i, p := range requests {
@@ -437,7 +438,7 @@ func AvisoTerminadas(ts []Tarefa, active int) string {
 			}
 		default:
 			sb.WriteString("error: " + orEmpty(t.Erro) + "\n")
-			sb.WriteString("(this sub-agent did NOT produce a result: relaunch it or go on without it)\n")
+			sb.WriteString("(this sub-agent did NOT produce a result: relaunch it in a LATER turn, or go on without it)\n")
 		}
 	}
 	if active > 0 {

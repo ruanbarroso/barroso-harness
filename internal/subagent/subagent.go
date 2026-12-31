@@ -38,6 +38,7 @@ import (
 
 	"github.com/ruanbarroso/barroso-harness/internal/config"
 	"github.com/ruanbarroso/barroso-harness/internal/runtime"
+	"github.com/ruanbarroso/barroso-harness/internal/tools"
 )
 
 const (
@@ -756,6 +757,9 @@ func (g *Gerente) spawnDe(dono string, ctx context.Context, request string, over
 	// Explicit identity: the child knows it is not the root, and the last level
 	// loses the delegation tool. Only levels above the maximum get the tools.
 	t.sess.DefinirProfundidadeAgente(t.Prof)
+	// Its own job set: the sub-agent sees only its jobs. No host is registered
+	// on it, so the shell tool tells the child it cannot be woken.
+	t.sess.DefinirJobs(tools.NewJobSet())
 	if t.Prof < runtime.ProfundidadeMaxima {
 		t.sess.Injetar(especificacoesDe(g, t.ID)...)
 	}
