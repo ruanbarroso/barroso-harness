@@ -147,6 +147,10 @@ func walkFiles(ctx context.Context, root string, visit func(abs, rel string, d f
 	files := 0
 	var limit walkLimit
 	errStop := fmt.Errorf("stop")
+	// WalkDir does not follow a root that is itself a link.
+	if resolved, err := filepath.EvalSymlinks(root); err == nil {
+		root = resolved
+	}
 	err := filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
 		if err != nil {
 			if p == root {
@@ -191,6 +195,16 @@ func walkFiles(ctx context.Context, root string, visit func(abs, rel string, d f
 	return limit, err
 }
 
+// braceSet matches {a,b}, which globRegexp would take literally.
+var braceSet = regexp.MustCompile(`\{[^{}/]*,[^{}/]*\}`)
+
+func refuseBraces(pattern string) error {
+	if braceSet.MatchString(pattern) {
+		return fmt.Errorf("brace sets like {a,b} are not supported in %q: run one call per alternative, or use a broader pattern", pattern)
+	}
+	return nil
+}
+
 // ── grep ─────────────────────────────────────────────────────────────────
 
 func specGrep() Spec {
@@ -224,7 +238,7 @@ func execGrep(ctx context.Context, cwd string, raw json.RawMessage) (string, err
 		Pattern       string `json:"pattern"`
 		Path          string `json:"path"`
 		Include       string `json:"include"`
-		CaseSensitive bool   `json:"caseSensitive"`
+		CaseSensitive *bool  `json:"caseSensitive"`
 		Context       int    `json:"context"`
 		Output        string `json:"output"`
 	}
@@ -235,7 +249,7 @@ func execGrep(ctx context.Context, cwd string, raw json.RawMessage) (string, err
 		return "", fmt.Errorf("pattern is required")
 	}
 	expr := c.Pattern
-	if !c.CaseSensitive {
+	if c.CaseSensitive != nil && !*c.CaseSensitive {
 		expr = "(?i)" + expr
 	}
 	re, err := regexp.Compile(expr)
@@ -251,6 +265,9 @@ func execGrep(ctx context.Context, cwd string, raw json.RawMessage) (string, err
 	}
 	if c.Context < 0 {
 		c.Context = 0
+	}
+	if err := refuseBraces(c.Include); err != nil {
+		return "", err
 	}
 	match, err := globMatcher(c.Include)
 	if err != nil {
@@ -268,16 +285,25 @@ func execGrep(ctx context.Context, cwd string, raw json.RawMessage) (string, err
 		count   int
 	}
 	var hits []fileHit
+	skipped, why := 0, ""
+	skip := func(reason string) { skipped, why = skipped+1, reason }
 	scan := func(abs, display string) {
 		fi, err := os.Stat(abs)
-		if err != nil || fi.Size() > maxSearchFileSize {
+		if err != nil {
+			skip(err.Error())
+			return
+		}
+		if fi.Size() > maxSearchFileSize {
+			skip("it is over 5 MiB")
 			return
 		}
 		b, err := os.ReadFile(abs)
 		if err != nil {
+			skip(err.Error())
 			return
 		}
 		if bytes.IndexByte(b[:min(len(b), binarySniffBytes)], 0) >= 0 {
+			skip("it is a binary file")
 			return
 		}
 		text := strings.ReplaceAll(string(b), "\r\n", "\n")
@@ -318,6 +344,9 @@ func execGrep(ctx context.Context, cwd string, raw json.RawMessage) (string, err
 	var limit walkLimit
 	if !info.IsDir() {
 		scan(root, filepath.ToSlash(c.Path))
+		if skipped > 0 {
+			return "", fmt.Errorf("%s was NOT searched: %s; use shell (grep -a) for it", c.Path, why)
+		}
 	} else {
 		limit, err = walkFiles(ctx, root, func(abs, rel string, _ fs.DirEntry) error {
 			if match(rel) {
@@ -333,8 +362,12 @@ func execGrep(ctx context.Context, cwd string, raw json.RawMessage) (string, err
 		}
 	}
 	sort.Slice(hits, func(i, j int) bool { return hits[i].display < hits[j].display })
+	note := limit.note()
+	if skipped > 0 {
+		note += fmt.Sprintf("\n[%d file(s) not searched: binary, unreadable or over 5 MiB]\n", skipped)
+	}
 	if len(hits) == 0 {
-		return "no matches" + limit.note(), nil
+		return "no matches" + note, nil
 	}
 
 	total := 0
@@ -366,7 +399,7 @@ func execGrep(ctx context.Context, cwd string, raw json.RawMessage) (string, err
 	if omitted == 0 && mode != "files" {
 		fmt.Fprintf(&sb, "(%d match(es) in %d file(s))\n", total, len(hits))
 	}
-	return truncate(sb.String(), outputCap-256) + limit.note(), nil
+	return truncate(sb.String(), outputCap-256) + note, nil
 }
 
 // ── glob ─────────────────────────────────────────────────────────────────
@@ -400,6 +433,9 @@ func execGlob(ctx context.Context, cwd string, raw json.RawMessage) (string, err
 	}
 	if strings.TrimSpace(c.Pattern) == "" {
 		return "", fmt.Errorf("pattern is required")
+	}
+	if err := refuseBraces(c.Pattern); err != nil {
+		return "", err
 	}
 	re, err := globRegexp(c.Pattern)
 	if err != nil {
