@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"fmt"
 	goruntime "runtime"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -392,6 +393,19 @@ func (s *Session) Send(ctx context.Context, r Renderer, cwd, prompt string) erro
 	return s.SendWithImages(ctx, r, cwd, prompt, nil)
 }
 
+type turnKey struct{}
+
+type turnMark struct{ _ byte }
+
+// Turn identifies the turn a tool call belongs to (nil outside Send). Every
+// call of a turn gets its own derived ctx, so the ctx itself cannot.
+func Turn(ctx context.Context) any {
+	if ctx == nil {
+		return nil
+	}
+	return ctx.Value(turnKey{})
+}
+
 // SendWithImages is Send with image files attached to the user message (the
 // full screen's pasted [Image N]). The paths go into the transcript and the
 // log; the dealer inlines the bytes on each request, so the model must
@@ -411,6 +425,8 @@ func (s *Session) SendWithImages(ctx context.Context, r Renderer, cwd, prompt st
 		ctx, cancel = context.WithTimeout(context.Background(), 30*time.Minute)
 		defer cancel()
 	}
+	// One value per turn, so tools can tell "again in this turn" apart.
+	ctx = context.WithValue(ctx, turnKey{}, new(turnMark))
 	start := time.Now()
 	if s.baroMD == nil {
 		b, err := instructions.Resolve(cwd)
@@ -1350,31 +1366,50 @@ func systemPromptDepth(cwd, baroMD string, canSpawn bool, now time.Time, deferre
 }
 
 func runTool(ctx context.Context, list []tools.Spec, cwd string, call dealer.ToolChamada) (string, error) {
+	name, raw := call.Nome, call.Args
+	// tool_call naming a tool that is loaded directly just runs it.
+	if name == toolCallName {
+		if inner, a, err := callArgs(json.RawMessage(raw)); err == nil && inner != toolCallName && hasTool(list, inner) {
+			name, raw = inner, string(a)
+		}
+	}
 	for _, s := range list {
-		if s.Name == call.Nome {
-			args := json.RawMessage(call.Args)
-			if t := strings.TrimSpace(call.Args); t == "" || t == "null" {
+		if s.Name == name {
+			args := json.RawMessage(raw)
+			if t := strings.TrimSpace(raw); t == "" || t == "null" {
 				args = json.RawMessage("{}")
 			}
+			args = unwrapDirect(name, s.Schema, args)
 			if miss := missingRequired(s.Schema, args); len(miss) > 0 {
-				return "", missingArgsErr(call.Nome, miss, call.Args)
+				return "", missingArgsErr(name, miss, raw, s.Schema)
 			}
 			return s.Exec(ctx, cwd, args)
 		}
 	}
-	return "", fmt.Errorf("unknown tool: %q (check the exact name)", call.Nome)
+	return "", fmt.Errorf("unknown tool: %q (check the exact name)", name)
 }
 
 // missingArgsErr explains a call that arrived without its required
-// arguments. Some gateways drop the arguments of parallel calls, so the model
-// is told what reached the harness and how to retry, instead of a tool
+// arguments. When other keys arrived, the names were wrong and the model is
+// told the right ones. When nothing arrived, some gateways drop the arguments
+// of parallel calls, so the model is told how to retry, instead of a tool
 // error ("empty command") that reads as its own mistake.
-func missingArgsErr(name string, miss []string, raw string) error {
+func missingArgsErr(name string, miss []string, raw string, schema map[string]any) error {
+	var sent map[string]any
+	if json.Unmarshal([]byte(raw), &sent) == nil && len(sent) > 0 {
+		keys := make([]string, 0, len(sent))
+		for k := range sent {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		return fmt.Errorf("%s needs %s. You sent: %s. Use exactly these names: %s. Call %s again with them",
+			name, strings.Join(miss, ", "), strings.Join(keys, ", "), strings.Join(paramNames(schema), ", "), name)
+	}
 	got := strings.TrimSpace(raw)
 	if got == "" {
 		got = "(empty)"
 	} else if len(got) > 200 {
-		got = got[:200] + "…"
+		got = clip(got, 200)
 	}
 	return fmt.Errorf("%s needs %s, but the call arrived with arguments %s. If you did send them, they were lost on the way (some gateways drop the arguments of parallel calls): call %s again, alone in its response",
 		name, strings.Join(miss, ", "), got, name)

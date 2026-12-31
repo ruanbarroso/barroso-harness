@@ -42,11 +42,10 @@ type loopGuard struct {
 	cyclesSinceCompact int
 }
 
-// blockedNotice is what a blocked round's tool_result carries in place of its
-// output. It does not repeat the steering notice: the model already got that
-// as a user message right after the round. Here the point is to name the lever
-// — this round was refused, act on what you have.
-const blockedNotice = "[loop guard] This round was refused: its result would be identical to the previous ones. Use what you already have, try a different approach or arguments, or answer the user with what you found and what is blocking you."
+// blockedNotice is appended to a blocked round's tool_result. It does not
+// repeat the steering notice: the model already got that as a user message
+// right after the round. The call did run, so it must not read as refused.
+const blockedNotice = "[loop guard] This call WAS executed (do not redo it), but its result is identical to the previous rounds. Use what you already have, try a different approach or arguments, or answer the user with what you found and what is blocking you."
 
 // observe takes one round's calls and their results and returns (notice,
 // verdict). results are aligned with calls by ToolID. A round with no calls is
@@ -56,8 +55,10 @@ func (g *loopGuard) observe(calls []dealer.ToolChamada, results []dealer.Mensage
 	if len(calls) == 0 {
 		return "", loopContinue
 	}
-	// Streak key: tool names plus output hashes, NOT arguments. Differently
-	// spelled arguments that produce the same output are the same loop.
+	// Streak key: tool names plus output hashes, NOT arguments: differently
+	// spelled arguments that produce the same output are the same loop. The
+	// exception is a bare success ("ok: ...", no output), which is identical
+	// for different work, so there the arguments count too.
 	out := outputs(calls, results)
 	if out != g.lastOut {
 		g.lastOut, g.count = out, 1
@@ -92,7 +93,7 @@ func (g *loopGuard) note(verdict int, calls []dealer.ToolChamada, results []deal
 }
 
 // blockedResults is the content of a blocked round's tool_results: the round's
-// REAL output with the refusal appended. The output is kept on purpose: it is
+// REAL output with the warning appended. The output is kept on purpose: it is
 // often the one thing that would unblock the model. Conversation 129051 (Bruce,
 // 2026-11-15): eight `listar_conversas` calls answered "há 2 contas; diga qual
 // em `conta`", and replacing that text with a generic refusal hid exactly the
@@ -112,7 +113,6 @@ func (g *loopGuard) blockedResults(verdict int, calls []dealer.ToolChamada, resu
 			break
 		}
 		out[i].Conteudo = byID[c.ID] + "\n\n" + blockedNotice
-		out[i].IsErro = true
 	}
 	return out
 }
@@ -222,17 +222,37 @@ func (g *loopGuard) Reset() {
 // outputs hashes the results of the round, keyed by tool name so a call that
 // moves position in the round does not look like a different outcome.
 func outputs(calls []dealer.ToolChamada, results []dealer.Mensagem) string {
-	byID := make(map[string]string, len(results))
+	byID := make(map[string]dealer.Mensagem, len(results))
 	for _, r := range results {
-		byID[r.ToolID] = r.Conteudo
+		byID[r.ToolID] = r
 	}
 	parts := make([]string, 0, len(calls))
 	for _, c := range calls {
-		h := sha256.Sum256([]byte(byID[c.ID]))
+		r := byID[c.ID]
+		key := r.Conteudo
+		if !r.IsErro && bareSuccess(key) {
+			key += "\x00" + c.Args
+		}
+		h := sha256.Sum256([]byte(key))
 		parts = append(parts, c.Nome+"\x00"+hex.EncodeToString(h[:8]))
 	}
 	sort.Strings(parts)
 	return strings.Join(parts, "\x01")
+}
+
+// bareSuccess reports a result that carries no information about the work
+// done: an "ok: ..." confirmation or a shell command without output.
+func bareSuccess(out string) bool {
+	t := strings.TrimSpace(out)
+	if t == "" || strings.HasPrefix(t, "ok:") {
+		return true
+	}
+	if rest, found := strings.CutPrefix(t, "exit_code: "); found {
+		_, body, _ := strings.Cut(rest, "stdout+stderr:")
+		body = strings.TrimSpace(body)
+		return body == "" || body == "(no output)"
+	}
+	return false
 }
 
 func names(calls []dealer.ToolChamada) []string {

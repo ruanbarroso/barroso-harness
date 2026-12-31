@@ -155,7 +155,17 @@ func isSynthetic(content string) bool {
 		strings.HasPrefix(content, loopNoticePrefix) ||
 		strings.HasPrefix(content, contextNotePrefix) ||
 		strings.HasPrefix(content, UpdatePrefix) ||
-		strings.HasPrefix(content, turnDropNotePrefix)
+		strings.HasPrefix(content, turnDropNotePrefix) ||
+		strings.HasPrefix(content, "[output limit]") ||
+		strings.HasPrefix(content, "[tool call as text]") ||
+		isNotice(content)
+}
+
+// isNotice reports a finished-work notice (background jobs, sub-agents) that
+// arrived as a user message.
+func isNotice(content string) bool {
+	return strings.HasPrefix(content, "[shell] Background jobs finished") ||
+		strings.HasPrefix(content, "[subagents]")
 }
 
 // compactHistory replaces everything before the CURRENT request (the last real

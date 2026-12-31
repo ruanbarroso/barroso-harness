@@ -124,7 +124,7 @@ func spillPrompts(h []dealer.Mensagem, wantBytes int, dir string) []dealer.Mensa
 	freed := 0
 	for i := len(out) - 1; i >= 0 && freed < wantBytes; i-- {
 		m := out[i]
-		if m.Role != "user" || isSummary(m.Conteudo) || isSynthetic(m.Conteudo) || len(m.Conteudo) <= minSpillPrompt {
+		if m.Role != "user" || isSummary(m.Conteudo) || (isSynthetic(m.Conteudo) && !isNotice(m.Conteudo)) || len(m.Conteudo) <= minSpillPrompt {
 			continue
 		}
 		path, err := writePromptFile(dir, m.Conteudo)
