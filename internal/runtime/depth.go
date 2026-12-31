@@ -33,17 +33,19 @@ func podeDelegar(depth int) bool { return depth < ProfundidadeMaxima }
 // identidadeProfundidade is the prompt block that states the depth. It is
 // empty for the root, so the root prompt stays byte for byte the same.
 func identidadeProfundidade(depth int) string {
+	// A sub-agent's turn has no job notices: nothing wakes it.
+	const noWake = "- You are NOT woken when a background shell job ends: wait for it with shell_output before you report.\n"
 	switch {
 	case depth <= 0:
 		return ""
 	case podeDelegar(depth):
 		return fmt.Sprintf("\n## Agent depth\n"+
 			"- You are a non-root sub-agent (depth=%d; the root is depth=0). You were started by another agent to do a delegated task: do that task and report back.\n"+
-			"- You may still delegate with subagent, but only the levels below you remain (maximum depth is %d), so delegate sparingly.\n",
+			"- You may still delegate with subagent, but only the levels below you remain (maximum depth is %d), so delegate sparingly.\n"+noWake,
 			depth, ProfundidadeMaxima)
 	default:
 		return fmt.Sprintf("\n## Agent depth\n"+
-			"- You are a sub-agent at the maximum depth (depth=%d). You cannot delegate: you have no subagent tool, so do the work yourself and report back.\n",
+			"- You are a sub-agent at the maximum depth (depth=%d). You cannot delegate: you have no subagent tool, so do the work yourself and report back.\n"+noWake,
 			depth)
 	}
 }

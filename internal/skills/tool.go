@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"path/filepath"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/ruanbarroso/barroso-harness/internal/tools"
 )
@@ -130,7 +131,11 @@ func specSkillRead(list []Skill) tools.Spec {
 				}
 				body := s.Corpo
 				if len(body) > bodyCap {
-					body = body[:bodyCap] + fmt.Sprintf(
+					end := bodyCap
+					for end > 0 && !utf8.RuneStart(body[end]) {
+						end--
+					}
+					body = body[:end] + fmt.Sprintf(
 						"\n\n[body truncated at %d KiB of %d; the rest is in %s]", bodyCap>>10, len(s.Corpo)>>10, s.Caminho)
 				}
 				return "# " + s.Nome + "\n\n" + body, nil

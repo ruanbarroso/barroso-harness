@@ -6,10 +6,12 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/ruanbarroso/barroso-harness/internal/config"
 	"github.com/ruanbarroso/barroso-harness/internal/runtime"
@@ -67,4 +69,24 @@ func TestOneLaunchPerTurnThroughSession(t *testing.T) {
 func toolProbe(fn func(context.Context) string) tools.Spec {
 	return tools.Spec{Name: "probe", Schema: map[string]any{"type": "object"},
 		Exec: func(ctx context.Context, _ string, _ json.RawMessage) (string, error) { return fn(ctx), nil }}
+}
+
+func TestLongResultKeepsTheConclusion(t *testing.T) {
+	t.Setenv("TMPDIR", t.TempDir())
+	long := "START " + strings.Repeat("é", 20<<10) + " CONCLUSION"
+	out := truncate(long, TetoResultado, "t1")
+	if !utf8.ValidString(out) || !strings.HasPrefix(out, "START ") || !strings.HasSuffix(out, "CONCLUSION") || len(out) > TetoResultado+600 {
+		t.Fatalf("len %d", len(out))
+	}
+	_, rest, ok := strings.Cut(out, "full text in ")
+	path, _, _ := strings.Cut(rest, " — ")
+	if b, err := os.ReadFile(path); !ok || err != nil || string(b) != long {
+		t.Fatalf("saved file %q: %v", path, err)
+	}
+}
+
+func TestSinglePromptIsNotBlockedBySchema(t *testing.T) {
+	if _, ok := spawnSpec(Novo(Config{}), "subagent").Schema["required"]; ok {
+		t.Fatal("prompt alone must reach Exec")
+	}
 }

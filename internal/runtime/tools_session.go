@@ -15,6 +15,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/ruanbarroso/barroso-harness/internal/tools"
 )
@@ -110,6 +111,7 @@ func sessionRetrieveSpec(s *Session) tools.Spec {
 			"properties": map[string]any{
 				"seq":       map[string]any{"type": "integer", "description": "event number (seq), as returned by session_search"},
 				"limit":     map[string]any{"type": "integer", "description": "byte limit of the returned content; default 8192"},
+				"offset":    map[string]any{"type": "integer", "description": "byte to start at, to read the rest of a long event; default 0"},
 				"sessionID": map[string]any{"type": "string", "description": "ANOTHER session's id, from session_list; omit for THIS session"},
 			},
 			"required": []string{"seq"},
@@ -118,6 +120,7 @@ func sessionRetrieveSpec(s *Session) tools.Spec {
 			var c struct {
 				Seq       int    `json:"seq"`
 				Limit     int    `json:"limit"`
+				Offset    int    `json:"offset"`
 				SessionID string `json:"sessionID"`
 			}
 			if err := json.Unmarshal(raw, &c); err != nil {
@@ -149,8 +152,18 @@ func sessionRetrieveSpec(s *Session) tools.Spec {
 			var sb strings.Builder
 			fmt.Fprintf(&sb, "session %s — seq %d [%s] %s\n", sessionLabel(s, target), e.Seq, e.Kind, e.Ts)
 			body := e.Payload
+			total := len(body)
+			from := min(max(c.Offset, 0), total)
+			for from < total && !utf8.RuneStart(body[from]) {
+				from++
+			}
+			body = body[from:]
 			if len(body) > limit {
-				body = body[:limit] + fmt.Sprintf("\n\n[truncated at %d of %d bytes; ask for a larger limit]", limit, len(e.Payload))
+				end := limit
+				for end > 0 && !utf8.RuneStart(body[end]) {
+					end--
+				}
+				body = body[:end] + fmt.Sprintf("\n\n[truncated at %d of %d bytes; continue with offset=%d]", from+end, total, from+end)
 			}
 			sb.WriteString(body)
 			return sb.String(), nil

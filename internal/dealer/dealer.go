@@ -102,13 +102,13 @@ type Mensagem struct {
 	ResponsesOutput []json.RawMessage `json:"responses_output,omitempty"`
 	// Origin names the endpoint and model that produced ResponsesOutput, so
 	// it is not replayed to another one. Empty = unknown (older logs).
-	Origin string `json:"responses_origin,omitempty"`
-	Conteudo        string            `json:"conteudo,omitempty"`
-	ToolID          string            `json:"tool_id,omitempty"`
-	ToolName        string            `json:"tool_name,omitempty"`
-	ToolArgs        string            `json:"tool_args,omitempty"`
-	IsErro          bool              `json:"is_erro,omitempty"`
-	Usage           *Usage            `json:"usage,omitempty"`
+	Origin   string `json:"responses_origin,omitempty"`
+	Conteudo string `json:"conteudo,omitempty"`
+	ToolID   string `json:"tool_id,omitempty"`
+	ToolName string `json:"tool_name,omitempty"`
+	ToolArgs string `json:"tool_args,omitempty"`
+	IsErro   bool   `json:"is_erro,omitempty"`
+	Usage    *Usage `json:"usage,omitempty"`
 	// Images are image file paths attached to a user message (pasted into the
 	// full screen as [Image N]). They are read and inlined as base64 data URLs
 	// on every request, so the model needs vision support.
@@ -145,8 +145,8 @@ type Rodada struct {
 	// ResponsesOutput preserves provider output items for store:false replay.
 	ResponsesOutput []json.RawMessage
 	// Origin is Mensagem.Origin of the message built from this round.
-	Origin string
-	FimPorTexto     bool
+	Origin      string
+	FimPorTexto bool
 	// Cortada: the provider stopped at the output cap (finish_reason
 	// "length"). Text and tool calls may be incomplete.
 	Cortada bool
